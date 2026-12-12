@@ -1,0 +1,12 @@
+{
+    "_readme": ["This file locks the dependencies of your project to a known state"],
+    "content-hash": "fixture",
+    "packages": [
+        {"name": "yiisoft/yii2", "version": "2.0.53"},
+        {"name": "yiisoft/yii2-bootstrap5", "version": "2.0.4"},
+        {"name": "yiisoft/yii2-composer", "version": "2.0.11"}
+    ],
+    "packages-dev": [
+        {"name": "yiisoft/yii2-debug", "version": "2.1.25"}
+    ]
+}

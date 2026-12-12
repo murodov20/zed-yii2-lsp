@@ -1,0 +1,18 @@
+[package]
+name = "zed-yii2"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Zed extension that runs the yii2-lsp language server next to your PHP language server"
+repository = "https://github.com/murodov20/zed-yii2-lsp"
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+zed_extension_api = "0.7.0"
+
+# Built separately from the server (target wasm32-wasip2).
+[workspace]
