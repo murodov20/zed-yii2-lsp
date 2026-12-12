@@ -473,6 +473,9 @@ fn stub_file_is_written() {
     assert!(stub.contains("@property \\app\\components\\Settings $settings"), "{stub}");
     assert!(stub.contains("@property \\app\\models\\User|null $identity"), "{stub}");
     assert!(stub.contains("class Yii extends \\yii\\BaseYii"), "{stub}");
+    assert!(stub.contains("@return T") && stub.contains("public static function createObject("), "{stub}");
+    let meta = std::fs::read_to_string(root.join(".yii2-lsp/.phpstorm.meta.php")).expect("meta file");
+    assert!(meta.contains("override(\\yii\\BaseYii::createObject(0), map(['' => '@']));"), "{meta}");
     assert_eq!(std::fs::read_to_string(root.join(".yii2-lsp/.gitignore")).unwrap(), "*\n");
     c.shutdown();
     let _ = std::fs::remove_dir_all(&root);

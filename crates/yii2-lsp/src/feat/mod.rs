@@ -14,6 +14,7 @@ pub mod rbac;
 pub mod routes;
 pub mod stubs;
 pub mod symbols;
+pub mod types;
 pub mod views;
 
 pub use symbols::symbols;
@@ -128,6 +129,9 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
     if let Some(h) = models::hover_member(ctx, offset) {
         return Some(h);
     }
+    if let Some(h) = types::hover(ctx, offset) {
+        return Some(h);
+    }
     crate::features::hover(ctx.src, ctx.tree, offset, &ctx.apps, Some(&ctx.root.path))
 }
 
@@ -180,5 +184,6 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
 pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
     let mut out = views::actions(ctx, start, end);
     out.extend(stubs::actions(ctx, start, end));
+    out.extend(types::actions(ctx, start, end));
     out
 }
