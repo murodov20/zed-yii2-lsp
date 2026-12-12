@@ -10,6 +10,19 @@ use yii\web\Controller;
 
 class SiteController extends Controller
 {
+    public function behaviors()
+    {
+        return [
+            'access' => [
+                'class' => \yii\filters\AccessControl::class,
+                'only' => ['about'],
+                'rules' => [
+                    ['allow' => true, 'roles' => ['@', 'admin']],
+                ],
+            ],
+        ];
+    }
+
     public function actions()
     {
         return [
@@ -27,6 +40,7 @@ class SiteController extends Controller
     public function actionAbout()
     {
         $email = Yii::$app->params['adminEmail'];
+        $canEdit = Yii::$app->user->can('updatePost');
         $post = Post::findOne(['slug' => 'about']);
         return $this->render('about', ['post' => $post, 'email' => $email]);
     }

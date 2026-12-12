@@ -540,3 +540,33 @@ fn configuration_keys() {
     assert!(md.contains("Maximum length"), "{md}");
     c.shutdown();
 }
+
+#[test]
+fn rbac_and_assets() {
+    let root = fixture("basic");
+    let mut c = Client::start();
+    c.initialize(&root);
+
+    let ctl = root.join("controllers/SiteController.php");
+    let text = c.open(&ctl);
+    let l = complete_at(&mut c, &ctl, &text, "can('updatePost')", "can('".len());
+    assert!(l.contains(&"admin".to_string()) && l.contains(&"updatePost".to_string()), "{l:?}");
+    let l = complete_at(&mut c, &ctl, &text, "'roles' => ['@', 'admin']", "'roles' => ['@', '".len());
+    assert!(l.contains(&"?".to_string()) && l.contains(&"admin".to_string()), "{l:?}");
+    let d = definition_at(&mut c, &ctl, &text, "can('updatePost')", "can('up".len());
+    assert!(d.iter().any(|u| u.contains("m240103_000000_init_rbac")), "{d:?}");
+
+    let asset = root.join("assets/AppAsset.php");
+    let text = c.open(&asset);
+    let l = complete_at(&mut c, &asset, &text, "'css/site.css'", "'css/".len());
+    assert!(l.contains(&"site.css".to_string()), "{l:?}");
+    let links = c.request("textDocument/documentLink", json!({"textDocument": {"uri": uri(&asset)}}));
+    let targets: Vec<&str> = links.as_array().unwrap().iter().map(|l| l["target"].as_str().unwrap()).collect();
+    assert!(targets.iter().any(|t| t.contains("web/css/site.css")), "{targets:?}");
+    let diags = codes(&c.diagnostics(&asset, 1));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].starts_with("asset-not-found:") && diags[0].contains("missing.css"), "{diags:?}");
+    let l = complete_at(&mut c, &asset, &text, "'yii\\web\\YiiAsset'", 1);
+    assert!(l.contains(&"app\\assets\\AppAsset".to_string()), "{l:?}");
+    c.shutdown();
+}

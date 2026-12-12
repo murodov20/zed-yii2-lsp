@@ -2,11 +2,13 @@
 //! that owns that kind of place.
 
 pub mod aliases;
+pub mod assets;
 pub mod config_keys;
 pub mod i18n;
 pub mod infer;
 pub mod models;
 pub mod params;
+pub mod rbac;
 pub mod routes;
 pub mod stubs;
 pub mod symbols;
@@ -25,6 +27,8 @@ enum Meaning {
     Route(routes::RouteKind),
     T(i18n::TRef),
     Key(config_keys::KeyRef),
+    Rbac(rbac::RbacRef),
+    Asset(assets::AssetRef),
     Attr(models::AttrRef),
     Alias,
 }
@@ -38,6 +42,12 @@ fn meaning(ctx: &Ctx, sc: &StringContext) -> Option<Meaning> {
     }
     if let Some(r) = i18n::detect(ctx, sc) {
         return Some(Meaning::T(r));
+    }
+    if let Some(r) = rbac::detect(ctx, sc) {
+        return Some(Meaning::Rbac(r));
+    }
+    if let Some(r) = assets::detect(ctx, sc) {
+        return Some(Meaning::Asset(r));
     }
     if let Some(r) = routes::detect(ctx, sc) {
         return Some(Meaning::Route(r));
@@ -62,6 +72,8 @@ pub fn complete(ctx: &Ctx, offset: usize) -> Vec<Item> {
             Some(Meaning::Route(r)) => routes::complete(ctx, &sc, &r),
             Some(Meaning::T(r)) => i18n::complete(ctx, &sc, &r),
             Some(Meaning::Key(r)) => config_keys::complete(ctx, &sc, &r),
+            Some(Meaning::Rbac(r)) => rbac::complete(ctx, &sc, &r),
+            Some(Meaning::Asset(r)) => assets::complete(ctx, &sc, &r),
             Some(Meaning::Attr(r)) => models::complete(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::complete(ctx, &sc.lit, false),
             None => vec![],
@@ -91,6 +103,8 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
             Meaning::Route(r) => routes::hover(ctx, &sc, &r),
             Meaning::T(r) => i18n::hover(ctx, &sc, &r),
             Meaning::Key(r) => config_keys::hover(ctx, &sc, &r),
+            Meaning::Rbac(r) => rbac::hover(ctx, &sc, &r),
+            Meaning::Asset(r) => assets::hover(ctx, &sc, &r),
             Meaning::Attr(r) => models::hover(ctx, &sc, &r),
             Meaning::Alias => aliases::hover(ctx, &sc.lit),
         }?;
@@ -110,6 +124,8 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
             Some(Meaning::Route(r)) => routes::definition(ctx, &sc, &r),
             Some(Meaning::T(r)) => i18n::definition(ctx, &sc, &r),
             Some(Meaning::Key(r)) => config_keys::definition(ctx, &sc, &r),
+            Some(Meaning::Rbac(r)) => rbac::definition(ctx, &sc, &r),
+            Some(Meaning::Asset(r)) => assets::definition(ctx, &sc, &r),
             Some(Meaning::Attr(r)) => models::definition(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::definition(ctx, &sc.lit, offset),
             None => vec![],
@@ -125,6 +141,7 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
 pub fn links(ctx: &Ctx) -> Vec<Link> {
     let mut out = views::links(ctx);
     out.extend(aliases::links(ctx));
+    out.extend(assets::links(ctx));
     out
 }
 
@@ -134,6 +151,8 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
     out.extend(routes::diagnostics(ctx));
     out.extend(i18n::diagnostics(ctx));
     out.extend(config_keys::diagnostics(ctx));
+    out.extend(rbac::diagnostics(ctx));
+    out.extend(assets::diagnostics(ctx));
     out.extend(models::diagnostics(ctx));
     out
 }
