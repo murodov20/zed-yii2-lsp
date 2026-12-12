@@ -736,7 +736,7 @@ fn parse_class(node: Node, src: &str, scope: &NameScope, path: &Path, root: &Pat
                         visibility: vis,
                         is_static,
                         span: span_at(src, n.start_byte(), n.end_byte()),
-                        doc: docb.summary.clone(),
+                        doc: if docb.summary.is_empty() { docb.var_description.clone() } else { docb.summary.clone() },
                         default,
                     });
                 }

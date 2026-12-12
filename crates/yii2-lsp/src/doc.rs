@@ -32,6 +32,8 @@ pub struct DocBlock {
     pub var: Option<String>,
     /// `@var Type $name` (inline variable annotations)
     pub var_name: Option<String>,
+    /// Text after `@var Type [$name]`.
+    pub var_description: String,
     pub ret: Option<String>,
     pub properties: Vec<DocProperty>,
     pub methods: Vec<DocMethod>,
@@ -154,6 +156,8 @@ pub fn parse(comment: &str, scope: &NameScope) -> DocBlock {
                         }
                         _ => {}
                     }
+                    let skip = 1 + usize::from(doc.var_name.is_some());
+                    doc.var_description = rest.split_whitespace().skip(skip).collect::<Vec<_>>().join(" ");
                 }
                 "return" => doc.ret = rest.split_whitespace().next().map(|t| resolve_type(t, scope)),
                 "property" | "property-read" | "property-write" => {

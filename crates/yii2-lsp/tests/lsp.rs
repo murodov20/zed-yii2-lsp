@@ -501,3 +501,42 @@ fn translations() {
     assert!(diags[0].starts_with("missing-translation:") && diags[0].contains("ru"), "{diags:?}");
     c.shutdown();
 }
+
+#[test]
+fn configuration_keys() {
+    let root = fixture("vendored");
+    let mut c = Client::start();
+    c.initialize(&root);
+
+    let view = root.join("views/site/index.php");
+    let text = c.open(&view);
+    let l = complete_at(&mut c, &view, &text, "'type' => 'warning'", 1);
+    assert!(l.contains(&"type".to_string()) && l.contains(&"id".to_string()), "{l:?}");
+    assert!(!l.contains(&"counter".to_string()), "static property offered: {l:?}");
+    let md = hover_at(&mut c, &view, &text, "'type' =>", 2);
+    assert!(md.contains("One of info"), "{md}");
+    let d = definition_at(&mut c, &view, &text, "'type' =>", 2);
+    assert!(d.iter().any(|u| u.ends_with("widgets/Alert.php")), "{d:?}");
+    let diags = codes(&c.diagnostics(&view, 1));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].starts_with("unknown-property:") && diags[0].contains("typo"), "{diags:?}");
+
+    let cfg = root.join("config/web.php");
+    let text = c.open(&cfg);
+    let l = complete_at(&mut c, &cfg, &text, "'ttl' => 60", 1);
+    assert!(l.contains(&"ttl".to_string()) && l.contains(&"prefix".to_string()), "{l:?}");
+    let diags = codes(&c.diagnostics(&cfg, 1));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].contains("'tll'"), "{diags:?}");
+
+    // Validator options in rules().
+    let model = root.join("models/Profile.php");
+    let text = c.open(&model);
+    let l = complete_at(&mut c, &model, &text, "'max' => 32", 1);
+    for k in ["max", "min", "message", "skipOnEmpty"] {
+        assert!(l.contains(&k.to_string()), "{k} missing: {l:?}");
+    }
+    let md = hover_at(&mut c, &model, &text, "'max' => 32", 2);
+    assert!(md.contains("Maximum length"), "{md}");
+    c.shutdown();
+}

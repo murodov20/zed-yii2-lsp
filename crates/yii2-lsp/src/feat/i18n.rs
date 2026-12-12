@@ -250,7 +250,8 @@ pub fn complete(ctx: &Ctx, sc: &StringContext, r: &TRef) -> Vec<Item> {
             }
             msgs.into_iter()
                 .map(|(k, ts)| {
-                    let detail = ts.iter().find(|(_, t)| !t.is_empty()).map(|(l, t)| format!("{l}: {t}")).unwrap_or_default();
+                    let detail =
+                        ts.iter().find(|(_, t)| !t.is_empty()).map(|(l, t)| format!("{l}: {t}")).unwrap_or_default();
                     let doc = ts.iter().map(|(l, t)| format!("- **{l}**: {t}")).collect::<Vec<_>>().join("\n");
                     Item::new(k, ItemKind::Text, span).detail(detail).doc(doc)
                 })

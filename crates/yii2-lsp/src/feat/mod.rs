@@ -2,6 +2,7 @@
 //! that owns that kind of place.
 
 pub mod aliases;
+pub mod config_keys;
 pub mod i18n;
 pub mod infer;
 pub mod models;
@@ -23,6 +24,7 @@ enum Meaning {
     Param(params::ParamRef),
     Route(routes::RouteKind),
     T(i18n::TRef),
+    Key(config_keys::KeyRef),
     Attr(models::AttrRef),
     Alias,
 }
@@ -43,6 +45,9 @@ fn meaning(ctx: &Ctx, sc: &StringContext) -> Option<Meaning> {
     if let Some(r) = models::detect(ctx, sc) {
         return Some(Meaning::Attr(r));
     }
+    if let Some(r) = config_keys::detect(ctx, sc) {
+        return Some(Meaning::Key(r));
+    }
     if sc.lit.prefix.starts_with('@') || sc.lit.value.as_deref().map(|v| v.starts_with('@')).unwrap_or(false) {
         return Some(Meaning::Alias);
     }
@@ -56,6 +61,7 @@ pub fn complete(ctx: &Ctx, offset: usize) -> Vec<Item> {
             Some(Meaning::Param(r)) => params::complete(ctx, &sc, &r),
             Some(Meaning::Route(r)) => routes::complete(ctx, &sc, &r),
             Some(Meaning::T(r)) => i18n::complete(ctx, &sc, &r),
+            Some(Meaning::Key(r)) => config_keys::complete(ctx, &sc, &r),
             Some(Meaning::Attr(r)) => models::complete(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::complete(ctx, &sc.lit, false),
             None => vec![],
@@ -84,6 +90,7 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
             Meaning::Param(r) => params::hover(ctx, &sc, &r),
             Meaning::Route(r) => routes::hover(ctx, &sc, &r),
             Meaning::T(r) => i18n::hover(ctx, &sc, &r),
+            Meaning::Key(r) => config_keys::hover(ctx, &sc, &r),
             Meaning::Attr(r) => models::hover(ctx, &sc, &r),
             Meaning::Alias => aliases::hover(ctx, &sc.lit),
         }?;
@@ -102,6 +109,7 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
             Some(Meaning::Param(r)) => params::definition(ctx, &sc, &r),
             Some(Meaning::Route(r)) => routes::definition(ctx, &sc, &r),
             Some(Meaning::T(r)) => i18n::definition(ctx, &sc, &r),
+            Some(Meaning::Key(r)) => config_keys::definition(ctx, &sc, &r),
             Some(Meaning::Attr(r)) => models::definition(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::definition(ctx, &sc.lit, offset),
             None => vec![],
@@ -125,6 +133,7 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
     out.extend(params::diagnostics(ctx));
     out.extend(routes::diagnostics(ctx));
     out.extend(i18n::diagnostics(ctx));
+    out.extend(config_keys::diagnostics(ctx));
     out.extend(models::diagnostics(ctx));
     out
 }
