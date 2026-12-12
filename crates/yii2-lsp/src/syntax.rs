@@ -92,8 +92,8 @@ pub struct StringContext<'t> {
     pub outer_array: Option<Node<'t>>,
 }
 
-impl StringContext<'_> {
-    pub fn call(&self) -> Option<&Call<'_>> {
+impl<'t> StringContext<'t> {
+    pub fn call(&self) -> Option<&Call<'t>> {
         match &self.place {
             Place::Arg(c) => Some(c),
             _ => None,

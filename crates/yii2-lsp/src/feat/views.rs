@@ -2,27 +2,41 @@
 //! layouts, and mailer views. Completion, go to definition, document links,
 //! a diagnostic for a missing view file and a code action that creates it.
 //! Also the variables a controller passes to a view (for `@var` tags).
+//!
+//! Nothing is evaluated at run time, so when a view path or a view name
+//! depends on a condition we keep every possible value (see [`cands`]):
+//! a `getViewPath()` with an `if` gives several view directories, and
+//! `render($mobile ? 'index-mobile' : 'index')` gives several names. Go to
+//! definition then returns every existing file and the editor lets the user
+//! pick; "view not found" is reported only when none of them exists.
 
 use crate::engine::{Action, ActionKind, Change, Ctx, Diag, Item, Link, Target};
 use crate::feat::aliases;
+use crate::feat::cands::{self, Strings};
 use crate::feat::infer::{self, Ty};
+use crate::index::ClassInfo;
 use crate::php::{self, NameScope};
 use crate::schema::camel2id;
 use crate::settings::Severity;
-use crate::syntax::{self, CallKind, Place, StringContext, StringLit};
+use crate::syntax::{self, Call, CallKind, Place, StringContext, StringLit};
 use crate::text::{span_at, Span};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tree_sitter::Node;
 
 const RENDER_METHODS: &[&str] = &["render", "renderpartial", "renderajax", "renderfile", "rendercontent"];
 
+/// Most "create view" quick fixes offered for one place.
+const MAX_CREATE_ACTIONS: usize = 6;
+
 /// How a view name is resolved at one place.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewBase {
-    /// Directory for relative names (`'index'`).
-    pub dir: Option<PathBuf>,
+    /// Directories for relative names (`'index'`). Several when the view
+    /// path depends on a condition (a `getViewPath()` with an `if`).
+    pub dirs: Vec<PathBuf>,
     /// Directory for names starting with `/` (the module's view path).
     pub module_dir: Option<PathBuf>,
     /// Directory for names starting with `//` (the application's view path).
@@ -98,12 +112,306 @@ fn controller_view_dirs(file: &Path, class_short: &str) -> Option<(PathBuf, Path
     Some((module_views.join(sub).join(id), module_views))
 }
 
-fn class_overrides(ctx: &Ctx, class: &str, method: &str, prop: &str) -> bool {
-    ctx.index
-        .hierarchy(class)
-        .iter()
-        .filter(|c| !c.vendor)
-        .any(|c| c.method(method).is_some() || c.prop(prop).map(|p| p.default.is_some()).unwrap_or(false))
+/// True when the project code of `class` (or of its ancestors and traits)
+/// changes the view path: overrides `getViewPath()`, gives `$viewPath` a
+/// default, or calls `setViewPath()` / assigns `$this->viewPath`.
+fn customises_view_path(ctx: &Ctx, class: &str) -> bool {
+    ctx.index.hierarchy(class).iter().take_while(|c| !c.vendor).any(|c| {
+        c.method("getViewPath").is_some()
+            || c.prop("viewPath").map(|p| p.default.is_some()).unwrap_or(false)
+            || with_file(ctx, &c.file, |src, _| {
+                let lower = src.to_ascii_lowercase();
+                lower.contains("->setviewpath(") || lower.contains("$this->viewpath =")
+            })
+            .unwrap_or(false)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Custom view paths: every directory an overridden `getViewPath()` may return
+
+/// What the default `getViewPath()` of the concrete class gives.
+struct ViewPathEnv<'c, 'a> {
+    ctx: &'c Ctx<'a>,
+    /// The class, its traits and ancestors, nearest first (project code only:
+    /// the chain stops at the first `vendor/` class).
+    chain: Vec<Arc<ClassInfo>>,
+    /// `parent::getViewPath()` of the framework class, as a path string.
+    default: Strings,
+    /// `$this->module->getViewPath()`.
+    module_dir: Option<String>,
+    /// `$this->id` (controllers).
+    id: Option<String>,
+}
+
+/// Runs `f` with the source and syntax tree of `file` (the open buffer when
+/// it is the current file).
+fn with_file<R>(ctx: &Ctx, file: &Path, f: impl FnOnce(&str, Node) -> R) -> Option<R> {
+    if crate::eval::normalize(file) == ctx.path {
+        return Some(f(ctx.src, ctx.tree.root_node()));
+    }
+    let src = std::fs::read_to_string(file).ok()?;
+    let tree = php::parse(&src)?;
+    Some(f(&src, tree.root_node()))
+}
+
+/// The declaration node of `class` (class or trait) in a file.
+fn find_class_node<'t>(root: Node<'t>, src: &str, short: &str) -> Option<Node<'t>> {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "class_declaration" | "trait_declaration")
+            && n.child_by_field_name("name").map(|x| php::text(x, src) == short).unwrap_or(false)
+        {
+            return Some(n);
+        }
+        if matches!(n.kind(), "program" | "namespace_definition" | "compound_statement" | "declaration_list") {
+            let mut c = n.walk();
+            stack.extend(n.named_children(&mut c));
+        }
+    }
+    None
+}
+
+fn find_method_node<'t>(class: Node<'t>, src: &str, name: &str) -> Option<Node<'t>> {
+    let body = class.child_by_field_name("body")?;
+    php::named_children(body).into_iter().find(|m| {
+        m.kind() == "method_declaration"
+            && m.child_by_field_name("name").map(|n| php::text(n, src).eq_ignore_ascii_case(name)).unwrap_or(false)
+    })
+}
+
+/// Expressions of every `return` in a function body (nested closures skipped).
+fn returns_of(function: Node) -> Vec<Node> {
+    let mut out = vec![];
+    let Some(body) = function.child_by_field_name("body") else { return out };
+    let mut stack = vec![body];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "anonymous_function" | "arrow_function" | "function_definition" | "class_declaration") {
+            continue;
+        }
+        if n.kind() == "return_statement" {
+            if let Some(e) = php::named_children(n).into_iter().next() {
+                out.push(e);
+            }
+            continue;
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out.sort_by_key(|n| n.start_byte());
+    out
+}
+
+fn is_this_member(node: Node, src: &str, member: &str) -> bool {
+    node.kind() == "member_access_expression"
+        && node.child_by_field_name("object").map(|o| php::text(o, src) == "$this").unwrap_or(false)
+        && node.child_by_field_name("name").map(|n| php::text(n, src) == member).unwrap_or(false)
+}
+
+fn is_call_on(node: Node, src: &str, object: &str, method: &str) -> bool {
+    node.kind() == "member_call_expression"
+        && node.child_by_field_name("object").map(|o| php::text(o, src) == object).unwrap_or(false)
+        && node.child_by_field_name("name").map(|n| php::text(n, src).eq_ignore_ascii_case(method)).unwrap_or(false)
+}
+
+impl ViewPathEnv<'_, '_> {
+    /// Answers for the Yii-specific parts of a view path expression.
+    /// `parent_level` is where `parent::getViewPath()` continues in the chain.
+    fn hook(&self, node: Node, src: &str, parent_level: Option<usize>, depth: usize) -> Option<Strings> {
+        let text = php::text(node, src);
+        match node.kind() {
+            "scoped_call_expression" => {
+                let scope = node.child_by_field_name("scope").map(|s| php::text(s, src).to_ascii_lowercase());
+                let name = node.child_by_field_name("name").map(|s| php::text(s, src).to_ascii_lowercase());
+                if scope.as_deref() == Some("parent") && name.as_deref() == Some("getviewpath") {
+                    return Some(match parent_level {
+                        Some(level) => self.getter_from(level, depth + 1),
+                        None => self.default.clone(),
+                    });
+                }
+                None
+            }
+            "member_call_expression" => {
+                if is_call_on(node, src, "$this->module", "getViewPath") {
+                    return Some(self.module_dir.clone().map(Strings::one).unwrap_or_else(Strings::unknown));
+                }
+                if is_call_on(node, src, "$this", "getViewPath") {
+                    return Some(Strings::unknown());
+                }
+                None
+            }
+            "member_access_expression" => {
+                if text == "$this->module->viewPath" {
+                    return Some(self.module_dir.clone().map(Strings::one).unwrap_or_else(Strings::unknown));
+                }
+                if is_this_member(node, src, "id") {
+                    return Some(self.id.clone().map(Strings::one).unwrap_or_else(Strings::unknown));
+                }
+                if is_this_member(node, src, "viewPath") {
+                    return Some(Strings::unknown());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// What `getViewPath()` returns when looked up from `level` in the chain.
+    fn getter_from(&self, level: usize, depth: usize) -> Strings {
+        if depth > 6 {
+            return Strings::unknown();
+        }
+        for (i, c) in self.chain.iter().enumerate().skip(level) {
+            if c.method("getViewPath").is_none() {
+                continue;
+            }
+            let short = c.short_name().to_string();
+            let file = c.file.clone();
+            let ctx = self.ctx;
+            let r = with_file(ctx, &file, |src, root| {
+                let Some(method) =
+                    find_class_node(root, src, &short).and_then(|cl| find_method_node(cl, src, "getViewPath"))
+                else {
+                    return Strings::unknown();
+                };
+                let scope = NameScope::from_tree(root, src);
+                let hook = |n: Node| self.hook(n, src, Some(i + 1), depth);
+                let mut out = Strings::default();
+                let returns = returns_of(method);
+                if returns.is_empty() {
+                    out.incomplete = true;
+                }
+                for r in returns {
+                    let mut ev = cands::Eval::new(src, &file, &scope, &ctx.apps).with_hook(&hook);
+                    out.union(ev.eval(r));
+                }
+                out
+            });
+            return r.unwrap_or_else(Strings::unknown);
+        }
+        self.default.clone()
+    }
+
+    /// Values given by `public $viewPath = '...'`, `$this->viewPath = ...` and
+    /// `$this->setViewPath(...)` anywhere in the project classes of the chain.
+    fn assigned_paths(&self) -> Strings {
+        let mut out = Strings::default();
+        for c in &self.chain {
+            if let Some(v) = c.prop("viewPath").and_then(|p| p.default.as_ref()) {
+                match v.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => out.incomplete = true,
+                }
+            }
+            let short = c.short_name().to_string();
+            let file = c.file.clone();
+            let ctx = self.ctx;
+            let found = with_file(ctx, &file, |src, root| {
+                let mut found = Strings::default();
+                let Some(class) = find_class_node(root, src, &short) else { return found };
+                let scope = NameScope::from_tree(root, src);
+                let hook = |n: Node| self.hook(n, src, None, 0);
+                let mut stack = vec![class];
+                while let Some(n) = stack.pop() {
+                    let value = if n.kind() == "assignment_expression"
+                        && n.child_by_field_name("left").map(|l| is_this_member(l, src, "viewPath")).unwrap_or(false)
+                    {
+                        n.child_by_field_name("right")
+                    } else if is_call_on(n, src, "$this", "setViewPath") {
+                        n.child_by_field_name("arguments")
+                            .and_then(|a| php::named_children(a).into_iter().find(|x| x.kind() == "argument"))
+                    } else {
+                        None
+                    };
+                    if let Some(v) = value {
+                        let mut ev = cands::Eval::new(src, &file, &scope, &ctx.apps).with_hook(&hook);
+                        found.union(ev.eval(v));
+                    }
+                    let mut cur = n.walk();
+                    stack.extend(n.named_children(&mut cur));
+                }
+                found
+            });
+            if let Some(f) = found {
+                out.union(f);
+            }
+        }
+        out
+    }
+}
+
+/// A path string from a view path expression: alias or absolute path.
+fn to_dir(ctx: &Ctx, s: &str) -> Option<PathBuf> {
+    let s = s.trim_end_matches(['/', '\\']);
+    let p = if s.starts_with('@') { ctx.resolve_alias(s)? } else { PathBuf::from(s) };
+    (p.is_absolute() || p.has_root()).then(|| crate::eval::normalize(&p))
+}
+
+/// Every directory the view path of `fqcn` may be, when the class (or one
+/// of its project ancestors) customises it. The second value is false when
+/// some branch could not be evaluated.
+fn custom_view_dirs(
+    ctx: &Ctx,
+    fqcn: &str,
+    default: &Path,
+    module_dir: Option<&Path>,
+    id: Option<&str>,
+) -> (Vec<PathBuf>, bool) {
+    // One file asks this for every render call; the answer only changes when
+    // the buffer or the class index does.
+    let src_hash = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ctx.src.hash(&mut h);
+        h.finish()
+    };
+    let key = (src_hash, ctx.index.generation(), ctx.path.clone(), fqcn.to_string());
+    if let Some(hit) = DIRS_CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return hit;
+    }
+    let out = compute_custom_view_dirs(ctx, fqcn, default, module_dir, id);
+    DIRS_CACHE.with(|c| *c.borrow_mut() = Some((key, out.clone())));
+    out
+}
+
+type DirsKey = (u64, u64, PathBuf, String);
+type DirsEntry = Option<(DirsKey, (Vec<PathBuf>, bool))>;
+
+thread_local! {
+    static DIRS_CACHE: std::cell::RefCell<DirsEntry> = const { std::cell::RefCell::new(None) };
+}
+
+fn compute_custom_view_dirs(
+    ctx: &Ctx,
+    fqcn: &str,
+    default: &Path,
+    module_dir: Option<&Path>,
+    id: Option<&str>,
+) -> (Vec<PathBuf>, bool) {
+    let chain: Vec<Arc<ClassInfo>> = ctx.index.hierarchy(fqcn).into_iter().take_while(|c| !c.vendor).collect();
+    let mut env = ViewPathEnv {
+        ctx,
+        chain,
+        default: Strings::one(default.to_string_lossy().into_owned()),
+        module_dir: module_dir.map(|d| d.to_string_lossy().into_owned()),
+        id: id.map(str::to_string),
+    };
+    // A path set with `setViewPath()` / `$this->viewPath =` replaces the
+    // default; it may be conditional, so both stay.
+    let assigned = env.assigned_paths();
+    env.default.union(assigned);
+    let all = env.getter_from(0, 0);
+    let mut complete = !all.incomplete;
+    let mut dirs: Vec<PathBuf> = vec![];
+    for v in &all.values {
+        match to_dir(ctx, v) {
+            Some(d) if !dirs.contains(&d) => dirs.push(d),
+            Some(_) => {}
+            None => complete = false,
+        }
+    }
+    let complete = complete && !dirs.is_empty();
+    (dirs, complete)
 }
 
 /// Base for `$this->render()` inside the current file at `node`.
@@ -117,25 +425,29 @@ fn base_for_this(ctx: &Ctx, node: Node) -> Option<ViewBase> {
         let is_widget = ctx.index.is_a(&fqcn, "yii\\base\\Widget");
         if is_controller || (short.ends_with("Controller") && !is_widget) {
             let (dir, module_dir) = controller_view_dirs(&ctx.path, &short)?;
-            let custom = class_overrides(ctx, &fqcn, "getViewPath", "viewPath");
+            let (dirs, complete) = if customises_view_path(ctx, &fqcn) {
+                let id = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+                custom_view_dirs(ctx, &fqcn, &dir, Some(&module_dir), id.as_deref())
+            } else {
+                (vec![dir], true)
+            };
             return Some(ViewBase {
-                confident: !custom && !theme && module_dir.is_dir(),
-                dir: (!custom).then_some(dir),
+                confident: complete && !theme && module_dir.is_dir(),
+                dirs,
                 module_dir: Some(module_dir),
                 app_dir,
                 file_only: false,
             });
         }
         if is_widget {
-            let custom = class_overrides(ctx, &fqcn, "getViewPath", "viewPath");
             let dir = ctx.path.parent()?.join("views");
-            return Some(ViewBase {
-                confident: !custom && !theme && dir.is_dir(),
-                dir: (!custom).then_some(dir),
-                module_dir: None,
-                app_dir,
-                file_only: false,
-            });
+            let (dirs, complete) = if customises_view_path(ctx, &fqcn) {
+                custom_view_dirs(ctx, &fqcn, &dir, None, None)
+            } else {
+                let ok = dir.is_dir();
+                (vec![dir], ok)
+            };
+            return Some(ViewBase { confident: complete && !theme, dirs, module_dir: None, app_dir, file_only: false });
         }
         return None;
     }
@@ -143,7 +455,7 @@ fn base_for_this(ctx: &Ctx, node: Node) -> Option<ViewBase> {
         let module_dir = view_root_of(&ctx.path);
         return Some(ViewBase {
             confident: !theme,
-            dir: ctx.path.parent().map(Path::to_path_buf),
+            dirs: ctx.path.parent().map(Path::to_path_buf).into_iter().collect(),
             module_dir,
             app_dir,
             file_only: false,
@@ -170,33 +482,110 @@ fn mailer_view_path(ctx: &Ctx) -> Option<PathBuf> {
     None
 }
 
-/// Recognises a view-name string and how to resolve it.
-pub fn detect(ctx: &Ctx, sc: &StringContext) -> Option<ViewBase> {
-    let call = sc.call()?;
-    let name = call.name.to_ascii_lowercase();
-    let first_arg = sc.is_direct_arg(0) || (sc.slots.is_empty() && call.arg_name.as_deref() == Some("view"));
-    if call.kind == CallKind::Method && name == "compose" {
-        // Mailer views: compose('view') or compose(['html' => 'a', 'text' => 'b']).
-        let ok_arg = first_arg
-            || (call.arg_index == 0
-                && sc.slots.len() == 1
-                && !sc.slots[0].is_key
-                && matches!(sc.slots[0].key.as_deref(), Some("html" | "text")));
-        let recv = call.receiver_node?;
-        let is_mailer = syntax::is_component_receiver(recv, ctx.src, &ctx.scope, "mailer")
-            || infer::type_of(ctx, recv).map(|t| ctx.index.is_a(&t.class, "yii\\mail\\BaseMailer")).unwrap_or(false);
-        if ok_arg && is_mailer {
-            let dir = mailer_view_path(ctx);
-            return Some(ViewBase {
-                confident: dir.as_ref().map(|d| d.is_dir()).unwrap_or(false),
-                dir,
-                module_dir: None,
-                app_dir: app_view_path(ctx),
-                file_only: false,
-            });
+// ---------------------------------------------------------------------------
+// Where a view name is given
+
+/// Walks up from an expression through the places that pass a value on
+/// unchanged: parentheses, both branches of `?:`, both sides of `??` and the
+/// arms of `match`. Returns the outermost such expression.
+pub fn transparent_top(node: Node) -> Node {
+    let mut n = node;
+    loop {
+        let Some(p) = n.parent() else { return n };
+        let up = match p.kind() {
+            "parenthesized_expression" => Some(p),
+            "conditional_expression" => {
+                let is_branch = p.child_by_field_name("body").map(|b| b.id() == n.id()).unwrap_or(false)
+                    || p.child_by_field_name("alternative").map(|b| b.id() == n.id()).unwrap_or(false)
+                    || (p.child_by_field_name("body").is_none()
+                        && p.child_by_field_name("condition").map(|b| b.id() == n.id()).unwrap_or(false));
+                is_branch.then_some(p)
+            }
+            "binary_expression" => {
+                let op = p.child_by_field_name("operator").map(|o| o.kind() == "??").unwrap_or(false);
+                op.then_some(p)
+            }
+            "match_conditional_expression" | "match_default_expression" => {
+                let is_value = p.child_by_field_name("return_expression").map(|r| r.id() == n.id()).unwrap_or(false);
+                if is_value {
+                    p.parent().and_then(|b| b.parent()).filter(|m| m.kind() == "match_expression")
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match up {
+            Some(u) => n = u,
+            None => return n,
         }
-        return None;
     }
+}
+
+/// The `argument` node a value ends up in: directly, through
+/// [`transparent_top`] wrappers, or through a local variable that is passed
+/// on (`$view = 'a'; ... render($view)`).
+fn flowing_argument<'t>(node: Node<'t>, src: &str, depth: usize) -> Vec<Node<'t>> {
+    let top = transparent_top(node);
+    let Some(p) = top.parent() else { return vec![] };
+    match p.kind() {
+        "argument" => vec![p],
+        "assignment_expression" if depth < 3 => {
+            let (Some(left), Some(right)) = (p.child_by_field_name("left"), p.child_by_field_name("right")) else {
+                return vec![];
+            };
+            if right.id() != top.id() || left.kind() != "variable_name" {
+                return vec![];
+            }
+            let name = php::text(left, src);
+            let Some(scope) = cands::scope_of(p) else { return vec![] };
+            let mut out = vec![];
+            let mut stack = vec![scope];
+            while let Some(n) = stack.pop() {
+                if n.id() != scope.id()
+                    && matches!(
+                        n.kind(),
+                        "anonymous_function" | "arrow_function" | "function_definition" | "method_declaration"
+                    )
+                {
+                    continue;
+                }
+                if n.kind() == "variable_name" && php::text(n, src) == name && n.id() != left.id() {
+                    let is_assign_target = n
+                        .parent()
+                        .filter(|q| matches!(q.kind(), "assignment_expression" | "augmented_assignment_expression"))
+                        .and_then(|q| q.child_by_field_name("left"))
+                        .map(|l| l.id() == n.id())
+                        .unwrap_or(false);
+                    if !is_assign_target {
+                        out.extend(flowing_argument(n, src, depth + 1));
+                    }
+                }
+                let mut c = n.walk();
+                stack.extend(n.named_children(&mut c));
+            }
+            out.sort_by_key(|a| a.start_byte());
+            out.dedup_by_key(|a| a.id());
+            out
+        }
+        _ => vec![],
+    }
+}
+
+/// A [`Call`] for the call that `argument` belongs to.
+fn call_of_argument<'t>(ctx: &Ctx, argument: Node<'t>) -> Option<Call<'t>> {
+    let args = argument.parent()?;
+    let call = args.parent()?;
+    let arg_nodes: Vec<Node> = php::named_children(args).into_iter().filter(|a| a.kind() == "argument").collect();
+    let arg_index = arg_nodes.iter().position(|a| a.id() == argument.id())?;
+    let arg_name = argument.child_by_field_name("name").map(|n| php::text(n, ctx.src).to_string());
+    syntax::describe_call(call, ctx.src, &ctx.scope, arg_index, arg_name, arg_nodes)
+}
+
+/// A view-name argument: `$this->render(<here>)` and friends.
+fn detect_call(ctx: &Ctx, call: &Call) -> Option<ViewBase> {
+    let name = call.name.to_ascii_lowercase();
+    let first_arg = call.arg_index == 0 || call.arg_name.as_deref() == Some("view");
     if call.kind != CallKind::Method || !first_arg || !RENDER_METHODS.contains(&name.as_str()) {
         return None;
     }
@@ -213,39 +602,116 @@ pub fn detect(ctx: &Ctx, sc: &StringContext) -> Option<ViewBase> {
         || recv_text == "$this->getView()"
     {
         // View::render() without a context: only absolute names work.
-        ViewBase { dir: None, module_dir: None, app_dir: app_view_path(ctx), file_only: false, confident: false }
+        ViewBase { dirs: vec![], module_dir: None, app_dir: app_view_path(ctx), file_only: false, confident: false }
     } else {
         return None;
     };
     if file_only {
         base.file_only = true;
-        base.dir = None;
+        base.dirs.clear();
     }
     Some(base)
 }
 
-/// Resolves a view name (`index`, `/site/x`, `//layouts/main`, `@app/x`).
-pub fn resolve(ctx: &Ctx, base: &ViewBase, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.contains('$') || name.contains('{') {
+/// Recognises a view-name string and how to resolve it.
+pub fn detect(ctx: &Ctx, sc: &StringContext) -> Option<ViewBase> {
+    detect_with_call(ctx, sc).map(|(b, _)| b)
+}
+
+/// Like [`detect`], also giving the render call the string ends up in.
+fn detect_with_call<'t>(ctx: &Ctx, sc: &StringContext<'t>) -> Option<(ViewBase, Option<Node<'t>>)> {
+    if let Some(call) = sc.call() {
+        let name = call.name.to_ascii_lowercase();
+        if call.kind == CallKind::Method && name == "compose" {
+            // Mailer views: compose('view') or compose(['html' => 'a', 'text' => 'b']).
+            let first_arg = sc.is_direct_arg(0) || (sc.slots.is_empty() && call.arg_name.as_deref() == Some("view"));
+            let ok_arg = first_arg
+                || (call.arg_index == 0
+                    && sc.slots.len() == 1
+                    && !sc.slots[0].is_key
+                    && matches!(sc.slots[0].key.as_deref(), Some("html" | "text")));
+            let recv = call.receiver_node?;
+            let is_mailer = syntax::is_component_receiver(recv, ctx.src, &ctx.scope, "mailer")
+                || infer::type_of(ctx, recv)
+                    .map(|t| ctx.index.is_a(&t.class, "yii\\mail\\BaseMailer"))
+                    .unwrap_or(false);
+            if ok_arg && is_mailer {
+                let dir = mailer_view_path(ctx);
+                return Some((
+                    ViewBase {
+                        confident: dir.as_ref().map(|d| d.is_dir()).unwrap_or(false),
+                        dirs: dir.into_iter().collect(),
+                        module_dir: None,
+                        app_dir: app_view_path(ctx),
+                        file_only: false,
+                    },
+                    Some(call.node),
+                ));
+            }
+            return None;
+        }
+        if !sc.slots.is_empty() {
+            return None;
+        }
+        return detect_call(ctx, call).map(|b| (b, Some(call.node)));
+    }
+    // Not a direct argument: a branch of `?:`/`??`/`match`, or a variable
+    // that is passed to `render()` later on.
+    if !sc.slots.is_empty() {
         return None;
     }
-    let p = if name.starts_with('@') {
-        ctx.resolve_alias(name)?
+    for argument in flowing_argument(sc.lit.node, ctx.src, 0) {
+        let Some(call) = call_of_argument(ctx, argument) else { continue };
+        if let Some(b) = detect_call(ctx, &call) {
+            return Some((b, Some(call.node)));
+        }
+    }
+    None
+}
+
+/// Resolves a view name (`index`, `/site/x`, `//layouts/main`, `@app/x`) to
+/// every file it may mean, one per candidate view directory.
+pub fn resolve_all(ctx: &Ctx, base: &ViewBase, name: &str) -> Vec<PathBuf> {
+    if name.is_empty() || name.contains('$') || name.contains('{') {
+        return vec![];
+    }
+    let found: Vec<PathBuf> = if name.starts_with('@') {
+        ctx.resolve_alias(name).into_iter().collect()
     } else if base.file_only {
         let p = PathBuf::from(name);
         if !p.is_absolute() {
-            return None;
+            return vec![];
         }
-        p
+        vec![p]
     } else if let Some(rest) = name.strip_prefix("//") {
-        base.app_dir.as_ref()?.join(rest)
+        base.app_dir.iter().map(|d| d.join(rest)).collect()
     } else if let Some(rest) = name.strip_prefix('/') {
-        base.module_dir.as_ref().or(base.app_dir.as_ref())?.join(rest)
+        base.module_dir.as_ref().or(base.app_dir.as_ref()).map(|d| d.join(rest)).into_iter().collect()
     } else {
-        base.dir.as_ref()?.join(name)
+        base.dirs.iter().map(|d| d.join(name)).collect()
     };
-    let p = if p.extension().is_none() { p.with_extension("php") } else { p };
-    Some(crate::eval::normalize(&p))
+    let mut out: Vec<PathBuf> = vec![];
+    for p in found {
+        let p = if p.extension().is_none() { p.with_extension("php") } else { p };
+        let p = crate::eval::normalize(&p);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Every file several names may mean.
+fn resolve_names(ctx: &Ctx, base: &ViewBase, names: &[String]) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = vec![];
+    for n in names {
+        for p in resolve_all(ctx, base, n) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
 }
 
 pub fn complete(ctx: &Ctx, sc: &StringContext, base: &ViewBase) -> Vec<Item> {
@@ -256,45 +722,171 @@ pub fn complete(ctx: &Ctx, sc: &StringContext, base: &ViewBase) -> Vec<Item> {
     if base.file_only {
         return vec![];
     }
-    let (dir_text, _) = match lit.prefix.rfind('/') {
-        Some(i) => (&lit.prefix[..=i], ()),
-        None => ("", ()),
+    let dir_text = match lit.prefix.rfind('/') {
+        Some(i) => &lit.prefix[..=i],
+        None => "",
     };
-    let dir = if let Some(rest) = dir_text.strip_prefix("//") {
-        base.app_dir.as_ref().map(|d| d.join(rest))
+    let dirs: Vec<PathBuf> = if let Some(rest) = dir_text.strip_prefix("//") {
+        base.app_dir.iter().map(|d| d.join(rest)).collect()
     } else if let Some(rest) = dir_text.strip_prefix('/') {
-        base.module_dir.as_ref().or(base.app_dir.as_ref()).map(|d| d.join(rest))
+        base.module_dir.as_ref().or(base.app_dir.as_ref()).map(|d| d.join(rest)).into_iter().collect()
     } else {
-        base.dir.as_ref().map(|d| d.join(dir_text))
+        base.dirs.iter().map(|d| d.join(dir_text)).collect()
     };
-    let Some(dir) = dir else { return vec![] };
     let (s, e) = aliases::segment(lit, ctx.src);
-    aliases::path_items(ctx, &dir, s, e, false, "view")
+    let many = dirs.len() > 1;
+    let mut out: Vec<Item> = vec![];
+    for dir in &dirs {
+        let detail = if many { format!("view in {}", ctx.rel(dir)) } else { "view".to_string() };
+        for item in aliases::path_items(ctx, dir, s, e, false, &detail) {
+            match out.iter_mut().find(|i| i.label == item.label) {
+                // The same name in two view paths: one item that says so.
+                Some(existing) => {
+                    if let Some(d) = &mut existing.detail {
+                        if !d.contains(" and ") && many {
+                            d.push_str(&format!(" and {}", ctx.rel(dir)));
+                        }
+                    }
+                }
+                None => out.push(item),
+            }
+        }
+    }
+    out
 }
 
 pub fn definition(ctx: &Ctx, sc: &StringContext, base: &ViewBase) -> Vec<Target> {
     let Some(name) = sc.lit.value.as_deref() else { return vec![] };
-    match resolve(ctx, base, name) {
-        Some(p) if p.is_file() => vec![Target::file(p)],
-        _ => vec![],
-    }
+    resolve_all(ctx, base, name).into_iter().filter(|p| p.is_file()).map(Target::file).collect()
+}
+
+fn candidate_lines(ctx: &Ctx, paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            let state = if p.is_file() { "" } else { " (does not exist)" };
+            format!("- `{}`{state}", ctx.rel(p))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn hover(ctx: &Ctx, sc: &StringContext, base: &ViewBase) -> Option<String> {
     let name = sc.lit.value.as_deref()?;
-    let p = resolve(ctx, base, name)?;
-    let state = if p.is_file() { "" } else { " (does not exist)" };
-    Some(format!("**Yii view** `{}`{state}", ctx.rel(&p)))
+    let paths = resolve_all(ctx, base, name);
+    match paths.as_slice() {
+        [] => None,
+        [p] => {
+            let state = if p.is_file() { "" } else { " (does not exist)" };
+            Some(format!("**Yii view** `{}`{state}", ctx.rel(p)))
+        }
+        _ => Some(format!(
+            "**Yii view**, one of {} (the view path depends on a condition):\n\n{}",
+            paths.len(),
+            candidate_lines(ctx, &paths)
+        )),
+    }
 }
 
-/// Every view-name string in the file, with its base.
-fn view_strings<'t>(ctx: &'t Ctx) -> Vec<(StringLit<'t>, ViewBase)> {
+// ---------------------------------------------------------------------------
+// A view name given by an expression: `render($view)`, `render('a/' . $x)`
+
+/// The first argument of a render call that is not a plain string, with the
+/// view names it may hold.
+pub struct ViewExpr<'t> {
+    pub node: Node<'t>,
+    pub base: ViewBase,
+    pub names: Strings,
+    pub call: Node<'t>,
+}
+
+fn plain_literal(node: Node) -> bool {
+    let mut n = node;
+    while n.kind() == "parenthesized_expression" {
+        match php::named_children(n).last() {
+            Some(inner) => n = *inner,
+            None => return false,
+        }
+    }
+    matches!(n.kind(), "string" | "encapsed_string")
+}
+
+fn view_expr_of<'t>(ctx: &Ctx, argument: Node<'t>) -> Option<ViewExpr<'t>> {
+    let call = call_of_argument(ctx, argument)?;
+    let base = detect_call(ctx, &call)?;
+    let value = syntax::arg_value(argument)?;
+    if plain_literal(value) {
+        return None;
+    }
+    let names = cands::Eval::new(ctx.src, &ctx.path, &ctx.scope, &ctx.apps).eval(value);
+    Some(ViewExpr { node: value, base, names, call: call.node })
+}
+
+/// The view-name expression around `offset`, if any.
+pub fn expr_at<'t>(ctx: &Ctx<'t>, offset: usize) -> Option<ViewExpr<'t>> {
+    let mut n = ctx.tree.root_node().descendant_for_byte_range(offset, offset)?;
+    loop {
+        if n.kind() == "argument" {
+            if let Some(e) = view_expr_of(ctx, n) {
+                return Some(e);
+            }
+        }
+        if n.kind().ends_with("_statement") || matches!(n.kind(), "method_declaration" | "function_definition") {
+            return None;
+        }
+        n = n.parent()?;
+    }
+}
+
+/// Every render call whose view is given by an expression.
+fn view_exprs<'t>(ctx: &Ctx<'t>) -> Vec<ViewExpr<'t>> {
+    let mut out = vec![];
+    let mut stack = vec![ctx.tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "member_call_expression" | "nullsafe_member_call_expression") {
+            if let Some(first) = n
+                .child_by_field_name("arguments")
+                .and_then(|a| php::named_children(a).into_iter().find(|x| x.kind() == "argument"))
+            {
+                if let Some(e) = view_expr_of(ctx, first) {
+                    out.push(e);
+                }
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out.sort_by_key(|e| e.node.start_byte());
+    out
+}
+
+pub fn expr_definition(ctx: &Ctx, e: &ViewExpr) -> Vec<Target> {
+    resolve_names(ctx, &e.base, &e.names.values).into_iter().filter(|p| p.is_file()).map(Target::file).collect()
+}
+
+pub fn expr_hover(ctx: &Ctx, e: &ViewExpr) -> Option<(String, Span)> {
+    let paths = resolve_names(ctx, &e.base, &e.names.values);
+    let span = span_at(ctx.src, e.node.start_byte(), e.node.end_byte());
+    if paths.is_empty() {
+        return None;
+    }
+    let mut md = format!("**Yii view**, one of {}:\n\n{}", paths.len(), candidate_lines(ctx, &paths));
+    if e.names.incomplete {
+        md.push_str("\n\nOther values are only known at run time.");
+    }
+    Some((md, span))
+}
+
+/// Every view-name string in the file, with its base, the render call it
+/// ends up in, and whether it is the call's argument itself.
+fn view_strings<'t>(ctx: &Ctx<'t>) -> Vec<(StringLit<'t>, ViewBase, Option<Node<'t>>, bool)> {
     let mut out = vec![];
     for node in syntax::strings_in(ctx.tree.root_node()) {
         let Some(lit) = syntax::lit_of(node, ctx.src) else { continue };
         let sc = syntax::context_of(lit, ctx.src, &ctx.scope);
-        if let Some(base) = detect(ctx, &sc) {
-            out.push((sc.lit, base));
+        let direct = sc.call().is_some();
+        if let Some((base, call)) = detect_with_call(ctx, &sc) {
+            out.push((sc.lit, base, call, direct));
         }
     }
     out
@@ -302,19 +894,20 @@ fn view_strings<'t>(ctx: &'t Ctx) -> Vec<(StringLit<'t>, ViewBase)> {
 
 pub fn links(ctx: &Ctx) -> Vec<Link> {
     let mut out = vec![];
-    for (lit, base) in view_strings(ctx) {
+    for (lit, base, _, _) in view_strings(ctx) {
         let Some(name) = lit.value.as_deref() else { continue };
         if name.starts_with('@') {
             continue; // the alias feature links these
         }
-        if let Some(p) = resolve(ctx, &base, name) {
-            if p.is_file() {
-                out.push(Link {
-                    span: span_at(ctx.src, lit.content_start, lit.content_end),
-                    tooltip: ctx.rel(&p),
-                    target: Target::file(p),
-                });
-            }
+        // A link has one target: with several existing candidates, go to
+        // definition (which lists them all) is the way in.
+        let existing: Vec<PathBuf> = resolve_all(ctx, &base, name).into_iter().filter(|p| p.is_file()).collect();
+        if let [p] = existing.as_slice() {
+            out.push(Link {
+                span: span_at(ctx.src, lit.content_start, lit.content_end),
+                tooltip: ctx.rel(p),
+                target: Target::file(p.clone()),
+            });
         }
     }
     out
@@ -322,20 +915,54 @@ pub fn links(ctx: &Ctx) -> Vec<Link> {
 
 pub const DIAG_VIEW_NOT_FOUND: &str = "view-not-found";
 
+/// Missing-view message for the candidates of one place, or `None` when one
+/// of them exists (or none is inside the project).
+fn missing_message(ctx: &Ctx, paths: &[PathBuf]) -> Option<String> {
+    if paths.is_empty() || paths.iter().any(|p| p.is_file()) {
+        return None;
+    }
+    if !paths.iter().any(|p| p.parent().map(|d| d.starts_with(&ctx.root.path)).unwrap_or(false)) {
+        return None;
+    }
+    Some(match paths {
+        [p] => format!("View file not found: {}", ctx.rel(p)),
+        _ => format!(
+            "View file not found in any of {} places: {}",
+            paths.len(),
+            paths.iter().map(|p| ctx.rel(p)).collect::<Vec<_>>().join(", ")
+        ),
+    })
+}
+
 pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
     let Some(sev) = ctx.severity(DIAG_VIEW_NOT_FOUND, Some(Severity::Warning)) else { return vec![] };
     let mut out = vec![];
-    for (lit, base) in view_strings(ctx) {
-        if !base.confident {
+    // A plain string argument: missing when no view path has the file.
+    for (lit, base, _, direct) in view_strings(ctx) {
+        if !base.confident || !direct {
             continue;
         }
         let Some(name) = lit.value.as_deref() else { continue };
-        let Some(p) = resolve(ctx, &base, name) else { continue };
-        if !p.is_file() && p.parent().map(|d| d.starts_with(&ctx.root.path)).unwrap_or(false) {
+        if let Some(message) = missing_message(ctx, &resolve_all(ctx, &base, name)) {
             out.push(Diag {
                 span: span_at(ctx.src, lit.content_start, lit.content_end),
                 code: DIAG_VIEW_NOT_FOUND,
-                message: format!("View file not found: {}", ctx.rel(&p)),
+                message,
+                severity: sev,
+            });
+        }
+    }
+    // A name given by an expression: reported only when every value is known
+    // and none of the files exists.
+    for e in view_exprs(ctx) {
+        if !e.base.confident || e.names.incomplete || e.names.is_empty() {
+            continue;
+        }
+        if let Some(message) = missing_message(ctx, &resolve_names(ctx, &e.base, &e.names.values)) {
+            out.push(Diag {
+                span: span_at(ctx.src, e.node.start_byte(), e.node.end_byte()),
+                code: DIAG_VIEW_NOT_FOUND,
+                message,
                 severity: sev,
             });
         }
@@ -364,30 +991,48 @@ fn var_lines(ctx: &Ctx, params: Option<Node>) -> String {
     lines
 }
 
-/// Quick fix: create a missing view file.
-pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
-    let mut out = vec![];
-    for node in syntax::strings_in(ctx.tree.root_node()) {
-        if node.end_byte() < start || node.start_byte() > end {
+/// The `$params` argument (second) of a render call node.
+fn params_of_call(call: Node) -> Option<Node> {
+    let args = call.child_by_field_name("arguments")?;
+    let second = php::named_children(args).into_iter().filter(|a| a.kind() == "argument").nth(1)?;
+    syntax::arg_value(second)
+}
+
+/// "Create view" quick fixes, one per candidate file, when none exists.
+fn create_actions(ctx: &Ctx, paths: &[PathBuf], call: Option<Node>, out: &mut Vec<Action>) {
+    if paths.iter().any(|p| p.exists()) {
+        return;
+    }
+    let content = format!("<?php\n\n{}\n?>\n", var_lines(ctx, call.and_then(params_of_call)));
+    for p in paths.iter().filter(|p| p.starts_with(&ctx.root.path)).take(MAX_CREATE_ACTIONS) {
+        if out.iter().any(|a| a.changes.iter().any(|c| matches!(c, Change::Create { path, .. } if path == p))) {
             continue;
         }
-        let Some(lit) = syntax::lit_of(node, ctx.src) else { continue };
-        let sc = syntax::context_of(lit, ctx.src, &ctx.scope);
-        let Some(base) = detect(ctx, &sc) else { continue };
-        let Some(name) = sc.lit.value.as_deref() else { continue };
-        let Some(p) = resolve(ctx, &base, name) else { continue };
-        if p.exists() || !p.starts_with(&ctx.root.path) {
-            continue;
-        }
-        let params = sc.call().and_then(|c| c.args.get(1).copied()).and_then(syntax::arg_value);
-        let content = format!("<?php\n\n{}\n?>\n", var_lines(ctx, params));
         out.push(Action {
-            title: format!("Create view {}", ctx.rel(&p)),
+            title: format!("Create view {}", ctx.rel(p)),
             kind: ActionKind::QuickFix,
-            changes: vec![Change::Create { path: p, content }],
+            changes: vec![Change::Create { path: p.clone(), content: content.clone() }],
             command: None,
             fixes: Some(DIAG_VIEW_NOT_FOUND),
         });
+    }
+}
+
+/// Quick fix: create a missing view file (in each candidate view path).
+pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
+    let mut out = vec![];
+    for (lit, base, call, _) in view_strings(ctx) {
+        if lit.node.end_byte() < start || lit.node.start_byte() > end {
+            continue;
+        }
+        let Some(name) = lit.value.as_deref() else { continue };
+        create_actions(ctx, &resolve_all(ctx, &base, name), call, &mut out);
+    }
+    for e in view_exprs(ctx) {
+        if e.node.end_byte() < start || e.node.start_byte() > end || e.names.incomplete {
+            continue;
+        }
+        create_actions(ctx, &resolve_names(ctx, &e.base, &e.names.values), Some(e.call), &mut out);
     }
     if is_view_file(ctx) {
         if let Some(a) = add_var_tags_action(ctx) {
@@ -483,13 +1128,12 @@ fn for_each_render_of(ctx: &Ctx, view: &Path, mut f: impl FnMut(&Ctx, Option<Nod
                 continue;
             }
             let sc = syntax::context_of(lit, &caller.src, &other.scope);
-            let Some(base) = detect(&other, &sc) else { continue };
+            let Some((base, call)) = detect_with_call(&other, &sc) else { continue };
             let Some(name) = sc.lit.value.as_deref() else { continue };
-            if resolve(&other, &base, name).as_deref() != Some(view) {
+            if !resolve_all(&other, &base, name).iter().any(|p| p == view) {
                 continue;
             }
-            let params = sc.call().and_then(|c| c.args.get(1).copied()).and_then(syntax::arg_value);
-            f(&other, params);
+            f(&other, call.and_then(params_of_call));
         }
     }
     DEPTH.with(|d| d.set(depth));
@@ -569,11 +1213,21 @@ pub fn detect_layout(ctx: &Ctx, sc: &StringContext) -> Option<ViewBase> {
     let module_views = match &sc.place {
         Place::Assign { left } if php::text(*left, ctx.src) == "$this->layout" => in_controller(*left)?.1,
         Place::PropertyDefault { property, .. } if property == "layout" => in_controller(sc.lit.node)?.1,
+        // `$this->layout = $x ? 'a' : 'b'`: each branch is a layout name.
+        Place::Other => {
+            let top = transparent_top(sc.lit.node);
+            let assign = top.parent().filter(|p| p.kind() == "assignment_expression")?;
+            let left = assign.child_by_field_name("left")?;
+            if top.id() == left.id() || php::text(left, ctx.src) != "$this->layout" {
+                return None;
+            }
+            in_controller(left)?.1
+        }
         _ => return None,
     };
     let app_dir = app_view_path(ctx).map(|d| d.join("layouts"));
     Some(ViewBase {
-        dir: Some(module_views.join("layouts")),
+        dirs: vec![module_views.join("layouts")],
         module_dir: app_dir.clone(),
         app_dir,
         file_only: false,

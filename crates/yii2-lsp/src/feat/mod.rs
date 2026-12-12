@@ -3,6 +3,7 @@
 
 pub mod aliases;
 pub mod assets;
+pub mod cands;
 pub mod classes;
 pub mod config_keys;
 pub mod i18n;
@@ -103,7 +104,11 @@ fn string_span(ctx: &Ctx, sc: &StringContext) -> Span {
 
 pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
     if let Some(sc) = syntax::string_context(ctx.tree, ctx.src, offset, &ctx.scope) {
-        let md = match meaning(ctx, &sc)? {
+        let Some(m) = meaning(ctx, &sc) else {
+            // A part of a view name built from pieces: `render('a/' . $x)`.
+            return views::expr_at(ctx, offset).and_then(|e| views::expr_hover(ctx, &e));
+        };
+        let md = match m {
             Meaning::View(b) => views::hover(ctx, &sc, &b),
             Meaning::Param(r) => params::hover(ctx, &sc, &r),
             Meaning::Route(r) => routes::hover(ctx, &sc, &r),
@@ -116,6 +121,9 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
             Meaning::Alias => aliases::hover(ctx, &sc.lit),
         }?;
         return Some((md, string_span(ctx, &sc)));
+    }
+    if let Some(e) = views::expr_at(ctx, offset) {
+        return views::expr_hover(ctx, &e);
     }
     if let Some(h) = models::hover_member(ctx, offset) {
         return Some(h);
@@ -136,8 +144,11 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
             Some(Meaning::ClassName) => classes::definition(ctx, &sc),
             Some(Meaning::Attr(r)) => models::definition(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::definition(ctx, &sc.lit, offset),
-            None => vec![],
+            None => views::expr_at(ctx, offset).map(|e| views::expr_definition(ctx, &e)).unwrap_or_default(),
         };
+    }
+    if let Some(e) = views::expr_at(ctx, offset) {
+        return views::expr_definition(ctx, &e);
     }
     let members = models::definition_member(ctx, offset);
     if !members.is_empty() {

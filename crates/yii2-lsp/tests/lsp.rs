@@ -603,3 +603,26 @@ fn class_strings_and_missing_includes() {
     c.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn conditional_view_path_lists_every_candidate() {
+    let root = fixture("viewpaths");
+    let mut c = Client::start();
+    c.initialize(&root);
+    let ctl = root.join("controllers/SalesController.php");
+    let text = c.open(&ctl);
+    // Wait for the project model.
+    let l = complete_at(&mut c, &ctl, &text, "render('index')", "render('".len());
+    assert!(l.contains(&"only-new".to_string()), "{l:?}");
+    // Two locations: the editor shows a list to pick from.
+    let mut d = definition_at(&mut c, &ctl, &text, "render('index')", "render('in".len());
+    d.sort();
+    assert_eq!(d.len(), 2, "{d:?}");
+    assert!(d[0].ends_with("views/sales/index.php"), "{d:?}");
+    assert!(d[1].ends_with("views/sales/redesign/index.php"), "{d:?}");
+    let d = definition_at(&mut c, &ctl, &text, "render($view", "render($v".len());
+    assert_eq!(d.len(), 2, "{d:?}");
+    let diags = codes(&c.diagnostics(&ctl, 2));
+    assert_eq!(diags.iter().filter(|d| d.starts_with("view-not-found:")).count(), 2, "{diags:?}");
+    c.shutdown();
+}
