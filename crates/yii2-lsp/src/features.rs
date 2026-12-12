@@ -5,7 +5,7 @@
 
 use crate::eval::Origin;
 use crate::php::{self, NameScope};
-use crate::project::{App, Component, ComponentSource, FileContext, STOCK_APP_PROPERTIES};
+use crate::project::{App, Component, ComponentSource, STOCK_APP_PROPERTIES};
 use crate::text::{span_at, Encoding, Span};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -152,14 +152,13 @@ pub struct CompletionCandidate {
 
 /// Component IDs configured in the file's applications that generic PHP
 /// servers can't know about.
-pub fn complete(src: &str, tree: &Tree, offset: usize, ctx: &FileContext) -> Vec<CompletionCandidate> {
-    if !ctx.version.allows_yii2() || ctx.apps.is_empty() {
+pub fn complete(src: &str, tree: &Tree, offset: usize, apps: &[&App]) -> Vec<CompletionCandidate> {
+    if apps.is_empty() {
         return vec![];
     }
     let Some(target) = completion_target(src, tree, offset) else { return vec![] };
-    let root = ctx.root.map(|r| r.path.as_path());
     let mut ids: BTreeMap<&str, Vec<(&App, &Component)>> = BTreeMap::new();
-    for app in &ctx.apps {
+    for app in apps {
         for (id, c) in &app.components {
             if STOCK_APP_PROPERTIES.contains(&id.as_str()) || c.source == ComponentSource::Core {
                 continue;
@@ -179,7 +178,7 @@ pub fn complete(src: &str, tree: &Tree, offset: usize, ctx: &FileContext) -> Vec
         .map(|(id, entries)| CompletionCandidate {
             id: id.to_string(),
             detail: summarize_classes(&entries),
-            documentation: describe(id, &entries, ctx.apps.len(), root),
+            documentation: describe(id, &entries, apps.len(), None),
             span,
         })
         .collect()
@@ -245,27 +244,26 @@ pub fn describe(id: &str, entries: &[(&App, &Component)], app_count: usize, root
 
 /// Hover for `Yii::$app->id`. Silent for components that are only core
 /// defaults: the main PHP server already shows their declared type.
-pub fn hover(src: &str, tree: &Tree, offset: usize, ctx: &FileContext) -> Option<(String, Span)> {
-    if !ctx.version.allows_yii2() || ctx.apps.is_empty() {
+pub fn hover(src: &str, tree: &Tree, offset: usize, apps: &[&App], root: Option<&Path>) -> Option<(String, Span)> {
+    if apps.is_empty() {
         return None;
     }
     let access = access_at(src, tree, offset)?;
-    let entries = components_by_app(&ctx.apps, &access.name);
+    let entries = components_by_app(apps, &access.name);
     if entries.is_empty() || entries.iter().all(|(_, c)| c.source == ComponentSource::Core) {
         return None;
     }
-    let root = ctx.root.map(|r| r.path.as_path());
-    Some((describe(&access.name, &entries, ctx.apps.len(), root), span_at(src, access.start, access.end)))
+    Some((describe(&access.name, &entries, apps.len(), root), span_at(src, access.start, access.end)))
 }
 
 /// Go to the config entry of `Yii::$app->id`.
-pub fn definition(src: &str, tree: &Tree, offset: usize, ctx: &FileContext) -> Vec<Origin> {
-    if !ctx.version.allows_yii2() || ctx.apps.is_empty() {
+pub fn definition(src: &str, tree: &Tree, offset: usize, apps: &[&App]) -> Vec<Origin> {
+    if apps.is_empty() {
         return vec![];
     }
     let Some(access) = access_at(src, tree, offset) else { return vec![] };
     let mut out: Vec<Origin> = vec![];
-    for (_, c) in components_by_app(&ctx.apps, &access.name) {
+    for (_, c) in components_by_app(apps, &access.name) {
         if let Some(o) = &c.origin {
             if !out.contains(o) {
                 out.push(o.clone());

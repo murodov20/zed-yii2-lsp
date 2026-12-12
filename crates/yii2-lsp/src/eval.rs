@@ -316,6 +316,22 @@ impl Evaluator {
         result
     }
 
+    /// Evaluates one expression node of an already parsed file.
+    pub fn eval_node(&mut self, path: &Path, src: &str, root: Node, node: Node) -> Value {
+        let ctx = FileCtx { path: path.to_path_buf(), src, scope: NameScope::from_tree(root, src) };
+        self.eval(node, &ctx)
+    }
+
+    /// Runs a function or method body (`compound_statement`) and returns
+    /// what it returns, e.g. the array of `behaviors()` or `actions()`.
+    pub fn eval_body(&mut self, path: &Path, src: &str, scope: &NameScope, body: Node) -> Value {
+        let ctx = FileCtx { path: path.to_path_buf(), src, scope: scope.clone() };
+        match self.exec_block(body, &ctx) {
+            Flow::Return(v) => v,
+            Flow::Normal => Value::Null,
+        }
+    }
+
     fn exec_block(&mut self, node: Node, ctx: &FileCtx) -> Flow {
         for stmt in php::named_children(node) {
             if let Flow::Return(v) = self.exec_stmt(stmt, ctx) {

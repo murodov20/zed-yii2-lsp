@@ -28,12 +28,49 @@ pub struct Settings {
     pub components: BTreeMap<String, String>,
     /// Alias -> path (relative to the settings file's directory, or absolute).
     pub aliases: BTreeMap<String, String>,
-    /// Reserved for later phases (running PHP to read the config).
-    pub php: Option<serde_json::Value>,
-    /// Reserved for later phases (stub generation).
-    pub stubs: Option<serde_json::Value>,
+    /// Optional second layer: run PHP to read what static analysis can't.
+    pub php: Option<PhpSettings>,
+    /// IDE helper stubs in `.yii2-lsp/`.
+    pub stubs: Option<StubSettings>,
+    /// Diagnostic code -> "error" | "warning" | "info" | "hint" | "off".
+    pub diagnostics: BTreeMap<String, String>,
     /// Logging verbosity: "error", "warn", "info" (default), "debug".
     pub log_level: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PhpSettings {
+    /// Off unless the user turns it on: it runs the project's bootstrap code.
+    pub enabled: bool,
+    /// Command that runs PHP, e.g. `["php"]` or
+    /// `["docker", "compose", "exec", "-T", "app", "php"]`.
+    pub command: Vec<String>,
+    /// Milliseconds before the PHP process is stopped.
+    pub timeout_ms: u64,
+    /// Host path prefix -> path prefix as PHP sees it (for containers).
+    pub path_map: BTreeMap<String, String>,
+}
+
+impl Default for PhpSettings {
+    fn default() -> Self {
+        PhpSettings { enabled: false, command: vec!["php".into()], timeout_ms: 10_000, path_map: BTreeMap::new() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StubSettings {
+    /// Write `.yii2-lsp/_ide_helper.php` automatically (default true).
+    pub write: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -65,6 +102,29 @@ impl Settings {
         Some(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())))
     }
 
+    pub fn php_settings(&self) -> PhpSettings {
+        self.php.clone().unwrap_or_default()
+    }
+
+    pub fn write_stubs(&self) -> bool {
+        self.stubs.as_ref().and_then(|s| s.write).unwrap_or(true)
+    }
+
+    /// Severity for a diagnostic code, `None` when switched off.
+    pub fn severity(&self, code: &str, default: Option<Severity>) -> Option<Severity> {
+        match self.diagnostics.get(code).map(|s| s.to_ascii_lowercase()) {
+            Some(s) => match s.as_str() {
+                "error" => Some(Severity::Error),
+                "warning" | "warn" => Some(Severity::Warning),
+                "info" | "information" => Some(Severity::Info),
+                "hint" => Some(Severity::Hint),
+                "off" | "none" | "false" => None,
+                _ => default,
+            },
+            None => default,
+        }
+    }
+
     /// Fields set in `other` replace ours (maps are merged key by key).
     pub fn overlay(&self, other: &Settings) -> Settings {
         let mut s = self.clone();
@@ -88,6 +148,7 @@ impl Settings {
         if other.stubs.is_some() {
             s.stubs = other.stubs.clone();
         }
+        s.diagnostics.extend(other.diagnostics.clone());
         if other.log_level.is_some() {
             s.log_level = other.log_level.clone();
         }
@@ -111,7 +172,8 @@ mod tests {
             "env": {"YII_ENV": "dev"},
             "components": {"cache": "yii\\redis\\Cache"},
             "aliases": {"@uploads": "storage/uploads"},
-            "php": {"enabled": false, "command": ["php"]},
+            "php": {"enabled": false, "command": ["php"], "timeoutMs": 5000},
+            "diagnostics": {"view-not-found": "error", "unknown-route": "off"},
             "stubs": {"write": true},
             "include": ["app/**"],
             "exclude": ["legacy/**"],
@@ -121,5 +183,10 @@ mod tests {
         assert_eq!(s.applications[0].kind.as_deref(), Some("web"));
         assert_eq!(s.version_overrides["legacy/**"], "yii1");
         assert_eq!(s.components["cache"], "yii\\redis\\Cache");
+        assert_eq!(s.php_settings().timeout_ms, 5000);
+        assert!(s.write_stubs());
+        assert_eq!(s.severity("view-not-found", None), Some(Severity::Error));
+        assert_eq!(s.severity("unknown-route", Some(Severity::Warning)), None);
+        assert_eq!(s.severity("other", Some(Severity::Hint)), Some(Severity::Hint));
     }
 }

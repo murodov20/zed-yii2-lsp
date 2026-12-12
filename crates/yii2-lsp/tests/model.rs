@@ -37,7 +37,7 @@ fn complete_after_app(ws: &Workspace, path: &Path) -> Vec<String> {
     let offset = src.find("Yii::$app->").expect("no Yii::$app-> in file") + "Yii::$app->".len();
     let tree = features::parse(&src).unwrap();
     let ctx = ws.context_for(path, &src);
-    features::complete(&src, &tree, offset, &ctx).into_iter().map(|c| c.id).collect()
+    features::complete(&src, &tree, offset, &ctx.apps).into_iter().map(|c| c.id).collect()
 }
 
 #[test]

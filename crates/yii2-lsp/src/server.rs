@@ -1,20 +1,24 @@
 //! The LSP loop over stdio.
 
-use crate::features;
+use crate::engine::{self, Action, ActionKind, Change, Ctx, ItemKind, Target};
+use crate::feat;
 use crate::project::Workspace;
-use crate::settings::Settings;
-use crate::text::{offset_at, Encoding};
+use crate::settings::{Settings, Severity};
+use crate::text::{offset_at, Encoding, Span};
 use crate::uri;
 use crate::version;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
     DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
-    Notification as _,
+    Notification as _, PublishDiagnostics, ShowMessage,
 };
-use lsp_types::request::{Completion, GotoDefinition, HoverRequest, Request as _};
+use lsp_types::request::{
+    CodeActionRequest, Completion, DocumentLinkRequest, ExecuteCommand, GotoDefinition, HoverRequest, Request as _,
+    WorkspaceSymbolRequest,
+};
 use lsp_types::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -54,6 +58,10 @@ struct State {
     features_on: bool,
     can_register_features: bool,
     can_watch_files: bool,
+    /// The client applies `CreateFile` operations in workspace edits.
+    can_create_files: bool,
+    /// URIs we published diagnostics for (to clear them later).
+    published: HashSet<String>,
     building: bool,
     rebuild_queued: bool,
     model_tx: Sender<Arc<Workspace>>,
@@ -124,6 +132,16 @@ pub fn run_stdio() -> Result<(), BoxError> {
         .and_then(|d| d.dynamic_registration)
         .unwrap_or(false);
 
+    let can_create_files = caps
+        .workspace
+        .as_ref()
+        .and_then(|w| w.workspace_edit.as_ref())
+        .map(|e| {
+            e.document_changes.unwrap_or(false)
+                && e.resource_operations.as_ref().map(|r| r.contains(&ResourceOperationKind::Create)).unwrap_or(false)
+        })
+        .unwrap_or(false);
+
     let result = InitializeResult {
         capabilities: capabilities(has_yii2, encoding),
         server_info: Some(ServerInfo { name: "yii2-lsp".into(), version: Some(env!("CARGO_PKG_VERSION").into()) }),
@@ -141,6 +159,8 @@ pub fn run_stdio() -> Result<(), BoxError> {
         features_on: has_yii2,
         can_register_features,
         can_watch_files,
+        can_create_files,
+        published: HashSet::new(),
         building: false,
         rebuild_queued: false,
         model_tx,
@@ -192,16 +212,68 @@ fn capabilities(features: bool, enc: Encoding) -> ServerCapabilities {
         caps.completion_provider = Some(completion_options());
         caps.hover_provider = Some(HoverProviderCapability::Simple(true));
         caps.definition_provider = Some(OneOf::Left(true));
+        caps.document_link_provider =
+            Some(DocumentLinkOptions { resolve_provider: Some(false), work_done_progress_options: Default::default() });
+        caps.code_action_provider = Some(CodeActionProviderCapability::Options(code_action_options()));
+        caps.execute_command_provider = Some(command_options());
+        caps.workspace_symbol_provider = Some(OneOf::Left(true));
     }
     caps
 }
 
 fn completion_options() -> CompletionOptions {
     CompletionOptions {
-        trigger_characters: Some(vec![">".into()]),
+        trigger_characters: Some([">", "'", "\"", "@", "/", ":", "."].iter().map(|s| s.to_string()).collect()),
         resolve_provider: Some(false),
         ..Default::default()
     }
+}
+
+fn code_action_options() -> CodeActionOptions {
+    CodeActionOptions {
+        code_action_kinds: Some(vec![CodeActionKind::QUICKFIX, CodeActionKind::REFACTOR]),
+        resolve_provider: Some(false),
+        work_done_progress_options: Default::default(),
+    }
+}
+
+fn command_options() -> ExecuteCommandOptions {
+    ExecuteCommandOptions {
+        commands: engine::COMMANDS.iter().map(|c| c.to_string()).collect(),
+        work_done_progress_options: Default::default(),
+    }
+}
+
+fn item_kind(k: ItemKind) -> CompletionItemKind {
+    match k {
+        ItemKind::Property => CompletionItemKind::PROPERTY,
+        ItemKind::Field => CompletionItemKind::FIELD,
+        ItemKind::Method => CompletionItemKind::METHOD,
+        ItemKind::File => CompletionItemKind::FILE,
+        ItemKind::Folder => CompletionItemKind::FOLDER,
+        ItemKind::Class => CompletionItemKind::CLASS,
+        ItemKind::Value => CompletionItemKind::VALUE,
+        ItemKind::Keyword => CompletionItemKind::KEYWORD,
+        ItemKind::Constant => CompletionItemKind::CONSTANT,
+        ItemKind::Module => CompletionItemKind::MODULE,
+        ItemKind::Event => CompletionItemKind::EVENT,
+        ItemKind::Reference => CompletionItemKind::REFERENCE,
+        ItemKind::Text => CompletionItemKind::TEXT,
+        ItemKind::Variable => CompletionItemKind::VARIABLE,
+    }
+}
+
+fn lsp_severity(s: Severity) -> DiagnosticSeverity {
+    match s {
+        Severity::Error => DiagnosticSeverity::ERROR,
+        Severity::Warning => DiagnosticSeverity::WARNING,
+        Severity::Info => DiagnosticSeverity::INFORMATION,
+        Severity::Hint => DiagnosticSeverity::HINT,
+    }
+}
+
+fn zero_range() -> Range {
+    Range::new(Position::new(0, 0), Position::new(0, 0))
 }
 
 impl State {
@@ -327,6 +399,15 @@ impl State {
     fn on_model(&mut self, ws: Arc<Workspace>) {
         self.building = false;
         let has_yii2 = ws.has_yii2();
+        for root in &ws.roots {
+            if root.enabled && root.versions.yii2 && root.settings.write_stubs() {
+                match feat::stubs::write(root) {
+                    Ok(Some(p)) => log(2, format!("wrote {}", p.display())),
+                    Ok(None) => {}
+                    Err(e) => log(1, format!("could not write stubs: {e}")),
+                }
+            }
+        }
         self.model = Some(ws);
         if has_yii2 && !self.features_on {
             if self.can_register_features {
@@ -339,6 +420,10 @@ impl State {
         if self.rebuild_queued {
             self.rebuild_queued = false;
             self.start_build();
+        }
+        let open: Vec<String> = self.docs.keys().cloned().collect();
+        for u in open {
+            self.publish(&u);
         }
     }
 
@@ -360,7 +445,31 @@ impl State {
             Registration {
                 id: "yii2-definition".into(),
                 method: GotoDefinition::METHOD.into(),
-                register_options: Some(selector),
+                register_options: Some(selector.clone()),
+            },
+            Registration {
+                id: "yii2-document-link".into(),
+                method: DocumentLinkRequest::METHOD.into(),
+                register_options: Some(selector.clone()),
+            },
+            Registration {
+                id: "yii2-code-action".into(),
+                method: CodeActionRequest::METHOD.into(),
+                register_options: Some({
+                    let mut o = serde_json::to_value(code_action_options()).unwrap();
+                    o["documentSelector"] = selector["documentSelector"].clone();
+                    o
+                }),
+            },
+            Registration {
+                id: "yii2-execute-command".into(),
+                method: ExecuteCommand::METHOD.into(),
+                register_options: serde_json::to_value(command_options()).ok(),
+            },
+            Registration {
+                id: "yii2-workspace-symbol".into(),
+                method: WorkspaceSymbolRequest::METHOD.into(),
+                register_options: None,
             },
         ];
         log(2, "Yii 2 found after start; registering features");
@@ -374,22 +483,33 @@ impl State {
         match n.method.as_str() {
             DidOpenTextDocument::METHOD => {
                 let p: DidOpenTextDocumentParams = serde_json::from_value(n.params)?;
-                self.docs.insert(p.text_document.uri.as_str().to_string(), p.text_document.text);
+                let key = p.text_document.uri.as_str().to_string();
+                self.docs.insert(key.clone(), p.text_document.text);
+                self.publish(&key);
             }
             DidChangeTextDocument::METHOD => {
                 let p: DidChangeTextDocumentParams = serde_json::from_value(n.params)?;
                 if let Some(change) = p.content_changes.into_iter().last() {
                     // Full sync: the last change holds the whole document.
-                    self.docs.insert(p.text_document.uri.as_str().to_string(), change.text);
+                    let key = p.text_document.uri.as_str().to_string();
+                    self.update_index(&p.text_document.uri, &change.text);
+                    self.docs.insert(key.clone(), change.text);
+                    self.publish(&key);
                 }
             }
             DidCloseTextDocument::METHOD => {
                 let p: DidCloseTextDocumentParams = serde_json::from_value(n.params)?;
                 self.docs.remove(p.text_document.uri.as_str());
+                if self.published.remove(p.text_document.uri.as_str()) {
+                    self.send_diagnostics(p.text_document.uri.clone(), vec![]);
+                }
             }
             DidSaveTextDocument::METHOD => {
                 let p: DidSaveTextDocumentParams = serde_json::from_value(n.params)?;
                 if let Some(path) = uri::to_path(&p.text_document.uri) {
+                    if let Some(text) = self.doc_text(&p.text_document.uri) {
+                        self.update_index(&p.text_document.uri, &text);
+                    }
                     if self.affects_model(&path) {
                         self.start_build();
                     }
@@ -397,6 +517,13 @@ impl State {
             }
             DidChangeWatchedFiles::METHOD => {
                 let p: DidChangeWatchedFilesParams = serde_json::from_value(n.params)?;
+                for c in &p.changes {
+                    if c.typ != FileChangeType::DELETED && !self.docs.contains_key(c.uri.as_str()) {
+                        if let Some(text) = uri::to_path(&c.uri).and_then(|p| std::fs::read_to_string(p).ok()) {
+                            self.update_index(&c.uri, &text);
+                        }
+                    }
+                }
                 let relevant =
                     p.changes.iter().filter_map(|c| uri::to_path(&c.uri)).any(|path| self.affects_model(&path));
                 if relevant {
@@ -445,6 +572,22 @@ impl State {
                 let p: GotoDefinitionParams = serde_json::from_value(req.params)?;
                 serde_json::to_value(self.definition(&p.text_document_position_params))?
             }
+            DocumentLinkRequest::METHOD => {
+                let p: DocumentLinkParams = serde_json::from_value(req.params)?;
+                serde_json::to_value(self.document_links(&p.text_document.uri))?
+            }
+            CodeActionRequest::METHOD => {
+                let p: CodeActionParams = serde_json::from_value(req.params)?;
+                serde_json::to_value(self.code_actions(&p))?
+            }
+            ExecuteCommand::METHOD => {
+                let p: ExecuteCommandParams = serde_json::from_value(req.params)?;
+                self.execute_command(&p)
+            }
+            WorkspaceSymbolRequest::METHOD => {
+                let p: WorkspaceSymbolParams = serde_json::from_value(req.params)?;
+                serde_json::to_value(self.workspace_symbols(&p.query))?
+            }
             _ => {
                 self.send(Message::Response(Response::new_err(
                     id,
@@ -458,43 +601,64 @@ impl State {
         Ok(())
     }
 
-    /// Text, parse tree, cursor offset and file context for a position, or
-    /// `None` when the file is not Yii 2 code.
-    fn prepare<R>(
-        &self,
-        pos: &TextDocumentPositionParams,
-        f: impl FnOnce(&str, &tree_sitter::Tree, usize, &crate::project::FileContext) -> R,
-    ) -> Option<R> {
+    fn update_index(&self, uri: &Uri, text: &str) {
+        let (Some(model), Some(path)) = (self.model.as_ref(), uri::to_path(uri)) else { return };
+        if !path.extension().map(|e| e == "php").unwrap_or(false) {
+            return;
+        }
+        let path = crate::eval::normalize(&path);
+        if let Some(root) = model.nearest_root(&path) {
+            let rel = path.strip_prefix(&root.path).unwrap_or(&path);
+            if root.versions.yii2 && !crate::eval::is_vendor_path(rel) {
+                root.index.update_file(&path, text);
+            }
+        }
+    }
+
+    /// Runs `f` with the feature context of a document, or returns `None`
+    /// when the file is not Yii 2 code.
+    fn with_ctx<R>(&self, doc: &Uri, f: impl FnOnce(&Ctx) -> R) -> Option<R> {
         let model = self.model.as_ref()?;
-        let path = uri::to_path(&pos.text_document.uri)?;
-        let text = self.doc_text(&pos.text_document.uri)?;
-        let ctx = model.context_for(&path, &text);
-        if !ctx.version.allows_yii2() {
-            log(3, format!("{}: silent ({:?}: {})", path.display(), ctx.version, ctx.reason));
+        let path = uri::to_path(doc)?;
+        let text = self.doc_text(doc)?;
+        let fc = model.context_for(&path, &text);
+        if !fc.version.allows_yii2() {
+            log(3, format!("{}: silent ({:?}: {})", path.display(), fc.version, fc.reason));
             return None;
         }
-        let offset = offset_at(&text, pos.position, self.encoding)?;
-        let tree = features::parse(&text)?;
-        Some(f(&text, &tree, offset, &ctx))
+        let tree = crate::php::parse(&text)?;
+        let ctx = Ctx::new(model, &fc, &path, &text, &tree)?;
+        Some(f(&ctx))
+    }
+
+    fn offset(&self, ctx: &Ctx, pos: Position) -> Option<usize> {
+        offset_at(ctx.src, pos, self.encoding)
     }
 
     fn completion(&self, pos: &TextDocumentPositionParams) -> Option<CompletionResponse> {
         let enc = self.encoding;
-        let items = self.prepare(pos, features::complete)?;
+        let items = self.with_ctx(&pos.text_document.uri, |ctx| {
+            let off = self.offset(ctx, pos.position)?;
+            Some(feat::complete(ctx, off))
+        })??;
         if items.is_empty() {
             return None;
         }
         let items = items
             .into_iter()
             .map(|c| CompletionItem {
-                label: c.id.clone(),
-                kind: Some(CompletionItemKind::PROPERTY),
-                detail: Some(c.detail),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: c.documentation,
+                label: c.label.clone(),
+                kind: Some(item_kind(c.kind)),
+                detail: c.detail,
+                documentation: c
+                    .doc
+                    .map(|d| Documentation::MarkupContent(MarkupContent { kind: MarkupKind::Markdown, value: d })),
+                sort_text: c.sort,
+                filter_text: Some(c.label.clone()),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range: c.span.to_lsp(enc),
+                    new_text: c.insert.unwrap_or(c.label),
                 })),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit { range: c.span.to_lsp(enc), new_text: c.id })),
                 ..Default::default()
             })
             .collect();
@@ -503,20 +667,253 @@ impl State {
 
     fn hover(&self, pos: &TextDocumentPositionParams) -> Option<Hover> {
         let enc = self.encoding;
-        let (md, span) = self.prepare(pos, features::hover)??;
+        let (md, span) = self.with_ctx(&pos.text_document.uri, |ctx| {
+            let off = self.offset(ctx, pos.position)?;
+            feat::hover(ctx, off)
+        })??;
         Some(Hover {
             contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: md }),
             range: Some(span.to_lsp(enc)),
         })
     }
 
+    fn location(&self, t: &Target) -> Option<Location> {
+        Some(Location {
+            uri: uri::from_path(&t.path)?,
+            range: t.span.map(|s: Span| s.to_lsp(self.encoding)).unwrap_or_else(zero_range),
+        })
+    }
+
     fn definition(&self, pos: &TextDocumentPositionParams) -> Option<GotoDefinitionResponse> {
-        let origins = self.prepare(pos, features::definition)?;
-        let locs: Vec<Location> = origins.iter().filter_map(|o| features::location(o, self.encoding)).collect();
+        let targets = self.with_ctx(&pos.text_document.uri, |ctx| {
+            let off = self.offset(ctx, pos.position)?;
+            Some(feat::definition(ctx, off))
+        })??;
+        let locs: Vec<Location> = targets.iter().filter_map(|t| self.location(t)).collect();
         if locs.is_empty() {
             None
         } else {
             Some(GotoDefinitionResponse::Array(locs))
         }
+    }
+
+    fn document_links(&self, doc: &Uri) -> Option<Vec<DocumentLink>> {
+        let links = self.with_ctx(doc, feat::links)?;
+        let enc = self.encoding;
+        Some(
+            links
+                .into_iter()
+                .filter_map(|l| {
+                    let mut target = uri::from_path(&l.target.path)?;
+                    if let Some(s) = l.target.span {
+                        target = format!("{}#L{}", target.as_str(), s.start.line + 1).parse().ok()?;
+                    }
+                    Some(DocumentLink {
+                        range: l.span.to_lsp(enc),
+                        target: Some(target),
+                        tooltip: Some(l.tooltip),
+                        data: None,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn diagnostics_for(&self, key: &str) -> Option<(Uri, Vec<Diagnostic>)> {
+        let doc: Uri = key.parse().ok()?;
+        let enc = self.encoding;
+        let diags = self.with_ctx(&doc, feat::diagnostics).unwrap_or_default();
+        let diags = diags
+            .into_iter()
+            .map(|d| Diagnostic {
+                range: d.span.to_lsp(enc),
+                severity: Some(lsp_severity(d.severity)),
+                code: Some(NumberOrString::String(d.code.to_string())),
+                source: Some("yii2".into()),
+                message: d.message,
+                ..Default::default()
+            })
+            .collect();
+        Some((doc, diags))
+    }
+
+    fn publish(&mut self, key: &str) {
+        if self.model.is_none() {
+            return;
+        }
+        let Some((doc, diags)) = self.diagnostics_for(key) else { return };
+        if diags.is_empty() && !self.published.contains(key) {
+            return;
+        }
+        if diags.is_empty() {
+            self.published.remove(key);
+        } else {
+            self.published.insert(key.to_string());
+        }
+        self.send_diagnostics(doc, diags);
+    }
+
+    fn send_diagnostics(&self, doc: Uri, diagnostics: Vec<Diagnostic>) {
+        let params = PublishDiagnosticsParams { uri: doc, diagnostics, version: None };
+        self.send(Message::Notification(Notification::new(PublishDiagnostics::METHOD.into(), params)));
+    }
+
+    fn workspace_edit(&self, changes: &[Change]) -> Option<WorkspaceEdit> {
+        let enc = self.encoding;
+        let mut ops = vec![];
+        for c in changes {
+            match c {
+                Change::Create { path, content } => {
+                    if !self.can_create_files {
+                        return None;
+                    }
+                    let u = uri::from_path(path)?;
+                    ops.push(DocumentChangeOperation::Op(ResourceOp::Create(CreateFile {
+                        uri: u.clone(),
+                        options: Some(CreateFileOptions { overwrite: Some(false), ignore_if_exists: Some(true) }),
+                        annotation_id: None,
+                    })));
+                    ops.push(DocumentChangeOperation::Edit(TextDocumentEdit {
+                        text_document: OptionalVersionedTextDocumentIdentifier { uri: u, version: None },
+                        edits: vec![OneOf::Left(TextEdit { range: zero_range(), new_text: content.clone() })],
+                    }));
+                }
+                Change::Insert { path, at, text } => {
+                    let u = uri::from_path(path)?;
+                    ops.push(DocumentChangeOperation::Edit(TextDocumentEdit {
+                        text_document: OptionalVersionedTextDocumentIdentifier { uri: u, version: None },
+                        edits: vec![OneOf::Left(TextEdit { range: at.to_lsp(enc), new_text: text.clone() })],
+                    }));
+                }
+            }
+        }
+        if !self.can_create_files {
+            // Plain `changes` map for clients without document changes.
+            #[allow(clippy::mutable_key_type)] // the LSP type is keyed by Uri
+            let mut map: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+            for op in ops {
+                if let DocumentChangeOperation::Edit(e) = op {
+                    for edit in e.edits {
+                        if let OneOf::Left(t) = edit {
+                            map.entry(e.text_document.uri.clone()).or_default().push(t);
+                        }
+                    }
+                }
+            }
+            return Some(WorkspaceEdit { changes: Some(map), ..Default::default() });
+        }
+        Some(WorkspaceEdit { document_changes: Some(DocumentChanges::Operations(ops)), ..Default::default() })
+    }
+
+    fn code_actions(&self, p: &CodeActionParams) -> Option<CodeActionResponse> {
+        let actions: Vec<Action> = self.with_ctx(&p.text_document.uri, |ctx| {
+            let start = offset_at(ctx.src, p.range.start, self.encoding)?;
+            let end = offset_at(ctx.src, p.range.end, self.encoding)?;
+            Some(feat::actions(ctx, start, end))
+        })??;
+        let only = p.context.only.clone();
+        let mut out = vec![];
+        for a in actions {
+            let kind = match a.kind {
+                ActionKind::QuickFix => CodeActionKind::QUICKFIX,
+                ActionKind::Refactor => CodeActionKind::REFACTOR,
+            };
+            if let Some(only) = &only {
+                if !only.iter().any(|o| kind.as_str().starts_with(o.as_str())) {
+                    continue;
+                }
+            }
+            let edit = if a.changes.is_empty() {
+                None
+            } else {
+                match self.workspace_edit(&a.changes) {
+                    Some(e) => Some(e),
+                    None => continue,
+                }
+            };
+            let diagnostics = a.fixes.map(|code| {
+                p.context
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == Some(NumberOrString::String(code.to_string())))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            out.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: a.title.clone(),
+                kind: Some(kind),
+                diagnostics: diagnostics.filter(|d| !d.is_empty()),
+                edit,
+                command: a.command.map(|(cmd, args)| Command { title: a.title, command: cmd, arguments: Some(args) }),
+                ..Default::default()
+            }));
+        }
+        Some(out)
+    }
+
+    fn show_message(&self, typ: MessageType, message: String) {
+        let params = ShowMessageParams { typ, message };
+        self.send(Message::Notification(Notification::new(ShowMessage::METHOD.into(), params)));
+    }
+
+    fn execute_command(&mut self, p: &ExecuteCommandParams) -> serde_json::Value {
+        match p.command.as_str() {
+            engine::CMD_GENERATE_STUBS => {
+                let Some(model) = self.model.clone() else { return serde_json::Value::Null };
+                let mut written = vec![];
+                for root in model.roots.iter().filter(|r| r.enabled && r.versions.yii2) {
+                    match feat::stubs::write(root) {
+                        Ok(Some(p)) => written.push(p.display().to_string()),
+                        Ok(None) => {
+                            let p = root.path.join(feat::stubs::DIR).join(feat::stubs::FILE);
+                            if p.is_file() {
+                                written.push(p.display().to_string());
+                            }
+                        }
+                        Err(e) => self.show_message(MessageType::ERROR, format!("Yii 2 stubs: {e}")),
+                    }
+                }
+                if !written.is_empty() {
+                    self.show_message(MessageType::INFO, format!("Yii 2 IDE helper: {}", written.join(", ")));
+                }
+                serde_json::json!(written)
+            }
+            engine::CMD_RELOAD => {
+                self.start_build();
+                serde_json::Value::Null
+            }
+            engine::CMD_FILE_CONTEXT => {
+                let Some(model) = self.model.clone() else { return serde_json::Value::Null };
+                let Some(doc) = p.arguments.first().and_then(|a| a.as_str()).and_then(|s| s.parse::<Uri>().ok()) else {
+                    return serde_json::Value::Null;
+                };
+                let Some(path) = uri::to_path(&doc) else { return serde_json::Value::Null };
+                let text = self.doc_text(&doc).unwrap_or_default();
+                let fc = model.context_for(&path, &text);
+                let apps: Vec<&str> = fc.apps.iter().map(|a| a.name.as_str()).collect();
+                let msg = format!("{:?}: {} (applications: {})", fc.version, fc.reason, apps.join(", "));
+                self.show_message(MessageType::INFO, msg.clone());
+                serde_json::Value::String(msg)
+            }
+            _ => serde_json::Value::Null,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn workspace_symbols(&self, query: &str) -> Option<Vec<SymbolInformation>> {
+        let model = self.model.as_ref()?;
+        let mut out = vec![];
+        for s in feat::symbols(model, query) {
+            let Some(location) = self.location(&s.target) else { continue };
+            out.push(SymbolInformation {
+                name: s.name,
+                kind: s.kind,
+                tags: None,
+                deprecated: None,
+                location,
+                container_name: Some(s.container),
+            });
+        }
+        Some(out)
     }
 }

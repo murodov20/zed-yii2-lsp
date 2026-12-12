@@ -21,6 +21,9 @@ struct Client {
     stdin: ChildStdin,
     rx: Receiver<Value>,
     next_id: i64,
+    /// Notifications from the server seen so far.
+    notes: Vec<Value>,
+    options: Value,
 }
 
 impl Client {
@@ -60,7 +63,7 @@ impl Client {
                 }
             }
         });
-        Client { child, stdin, rx, next_id: 1 }
+        Client { child, stdin, rx, next_id: 1, notes: vec![], options: json!({"stubs": {"write": false}}) }
     }
 
     fn write(&mut self, msg: Value) {
@@ -87,6 +90,8 @@ impl Client {
                 if let Some(req_id) = msg.get("id") {
                     let reply = json!({"jsonrpc": "2.0", "id": req_id, "result": null});
                     self.write(reply);
+                } else {
+                    self.notes.push(msg);
                 }
                 continue;
             }
@@ -119,9 +124,13 @@ impl Client {
                 "capabilities": {
                     "general": {"positionEncodings": ["utf-8", "utf-16"]},
                     "textDocument": {"completion": {"dynamicRegistration": true}},
-                    "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": true}}
+                    "workspace": {
+                        "didChangeWatchedFiles": {"dynamicRegistration": true},
+                        "workspaceEdit": {"documentChanges": true, "resourceOperations": ["create"]}
+                    }
                 },
-                "workspaceFolders": [{"uri": uri(root), "name": "fixture"}]
+                "workspaceFolders": [{"uri": uri(root), "name": "fixture"}],
+                "initializationOptions": self.options.clone()
             }),
         );
         self.notify("initialized", json!({}));
@@ -135,6 +144,37 @@ impl Client {
             json!({"textDocument": {"uri": uri(path), "languageId": "php", "version": 1, "text": text}}),
         );
         text
+    }
+
+    /// Waits for the newest `publishDiagnostics` for `path` that has at least
+    /// `min` entries, and returns the diagnostics.
+    fn diagnostics(&mut self, path: &Path, min: usize) -> Vec<Value> {
+        let want = uri(path);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = self
+                .notes
+                .iter()
+                .rev()
+                .find(|n| n["method"] == "textDocument/publishDiagnostics" && n["params"]["uri"] == want.as_str())
+                .map(|n| n["params"]["diagnostics"].as_array().cloned().unwrap_or_default());
+            if let Some(d) = &found {
+                if d.len() >= min || Instant::now() > deadline {
+                    return d.clone();
+                }
+            }
+            if Instant::now() > deadline {
+                return found.unwrap_or_default();
+            }
+            match self.rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(msg) if msg.get("id").is_none() => self.notes.push(msg),
+                Ok(msg) => {
+                    let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": null});
+                    self.write(reply);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     fn shutdown(mut self) {
@@ -244,4 +284,196 @@ fn yii1_file_in_mixed_repo_gets_nothing() {
     let r = c.request("textDocument/completion", json!({"textDocument": {"uri": uri(&yii1)}, "position": pos}));
     assert!(r.is_null(), "Yii 1 file got completions: {r}");
     c.shutdown();
+}
+
+fn labels(list: &Value) -> Vec<String> {
+    let items = if list.is_array() { list.as_array() } else { list["items"].as_array() };
+    items.map(|v| v.iter().map(|i| i["label"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+}
+
+fn complete_at(c: &mut Client, path: &Path, text: &str, needle: &str, extra: usize) -> Vec<String> {
+    let pos = position_of(text, needle, extra);
+    labels(&c.request_until("textDocument/completion", json!({"textDocument": {"uri": uri(path)}, "position": pos})))
+}
+
+fn hover_at(c: &mut Client, path: &Path, text: &str, needle: &str, extra: usize) -> String {
+    let pos = position_of(text, needle, extra);
+    let h = c.request("textDocument/hover", json!({"textDocument": {"uri": uri(path)}, "position": pos}));
+    h["contents"]["value"].as_str().unwrap_or("").to_string()
+}
+
+fn definition_at(c: &mut Client, path: &Path, text: &str, needle: &str, extra: usize) -> Vec<String> {
+    let pos = position_of(text, needle, extra);
+    let d = c.request("textDocument/definition", json!({"textDocument": {"uri": uri(path)}, "position": pos}));
+    d.as_array().map(|a| a.iter().map(|l| l["uri"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+}
+
+fn codes(diags: &[Value]) -> Vec<String> {
+    diags
+        .iter()
+        .map(|d| format!("{}:{}", d["code"].as_str().unwrap_or(""), d["message"].as_str().unwrap_or("")))
+        .collect()
+}
+
+#[test]
+fn views_routes_params_and_aliases() {
+    let root = fixture("basic");
+    let mut c = Client::start();
+    let init = c.initialize(&root);
+    let caps = &init["capabilities"];
+    assert!(caps["documentLinkProvider"].is_object());
+    assert!(caps["codeActionProvider"].is_object());
+    assert_eq!(caps["workspaceSymbolProvider"], true);
+
+    let ctl = root.join("controllers/SiteController.php");
+    let text = c.open(&ctl);
+
+    // Views: completion, definition, missing-view diagnostic and quick fix.
+    let l = complete_at(&mut c, &ctl, &text, "render('about'", "render('".len());
+    assert!(l.contains(&"about".to_string()) && l.contains(&"contact".to_string()), "{l:?}");
+    let d = definition_at(&mut c, &ctl, &text, "render('contact'", "render('co".len());
+    assert!(d.iter().any(|u| u.ends_with("views/site/contact.php")), "{d:?}");
+
+    // Routes.
+    let l = complete_at(&mut c, &ctl, &text, "['site/index']", "['site/".len());
+    for r in ["site/about", "site/contact", "site/error", "site/index"] {
+        assert!(l.contains(&r.to_string()), "{r} missing: {l:?}");
+    }
+    let d = definition_at(&mut c, &ctl, &text, "['site/index']", "['site/in".len());
+    assert!(d.iter().any(|u| u.ends_with("controllers/SiteController.php")), "{d:?}");
+
+    // Params.
+    let l = complete_at(&mut c, &ctl, &text, "params['adminEmail']", "params['".len());
+    assert!(l.contains(&"adminEmail".to_string()) && l.contains(&"senderName".to_string()), "{l:?}");
+    let md = hover_at(&mut c, &ctl, &text, "params['adminEmail']", "params['ad".len());
+    assert!(md.contains("admin@example.com"), "{md}");
+
+    // Attributes in a condition.
+    let l = complete_at(&mut c, &ctl, &text, "['slug' => 'about']", "['".len());
+    assert!(l.contains(&"slug".to_string()) && l.contains(&"title".to_string()), "{l:?}");
+    assert!(!l.contains(&"draft".to_string()), "dropped column offered: {l:?}");
+
+    let diags = c.diagnostics(&ctl, 2);
+    let found = codes(&diags);
+    assert!(found.iter().any(|d| d.starts_with("view-not-found:")), "{found:?}");
+    assert!(found.iter().any(|d| d.starts_with("unknown-route:") && d.contains("site/nowhere")), "{found:?}");
+    assert_eq!(found.len(), 2, "{found:?}");
+
+    let missing = diags.iter().find(|d| d["code"] == "view-not-found").unwrap();
+    let actions = c.request(
+        "textDocument/codeAction",
+        json!({"textDocument": {"uri": uri(&ctl)}, "range": missing["range"], "context": {"diagnostics": [missing]}}),
+    );
+    let titles: Vec<&str> = actions.as_array().unwrap().iter().map(|a| a["title"].as_str().unwrap()).collect();
+    assert!(titles.iter().any(|t| t.contains("missing-view")), "{titles:?}");
+    let fix =
+        actions.as_array().unwrap().iter().find(|a| a["title"].as_str().unwrap().contains("missing-view")).unwrap();
+    let ops = fix["edit"]["documentChanges"].as_array().unwrap();
+    assert_eq!(ops[0]["kind"], "create");
+    assert!(ops[0]["uri"].as_str().unwrap().ends_with("views/site/missing-view.php"));
+    let content = ops[1]["edits"][0]["newText"].as_str().unwrap();
+    assert!(content.contains("@var") && content.contains("$url"), "{content}");
+
+    // Aliases in a view.
+    let view = root.join("views/site/about.php");
+    let vtext = c.open(&view);
+    let md = hover_at(&mut c, &view, &vtext, "@uploads/logo", 3);
+    assert!(md.contains("web/uploads"), "{md}");
+
+    // Workspace symbols.
+    let syms = c.request("workspace/symbol", json!({"query": "post"}));
+    let names: Vec<&str> = syms.as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    assert!(names.iter().any(|n| n.contains("post")), "{names:?}");
+
+    c.shutdown();
+}
+
+#[test]
+fn model_attributes() {
+    let root = fixture("basic");
+    let mut c = Client::start();
+    c.initialize(&root);
+
+    let post = root.join("models/Post.php");
+    let text = c.open(&post);
+    let l = complete_at(&mut c, &post, &text, "[['title', 'body'], 'required']", "[['".len());
+    for a in ["id", "title", "body", "author_id", "slug"] {
+        assert!(l.contains(&a.to_string()), "{a} missing: {l:?}");
+    }
+    assert!(!l.contains(&"draft".to_string()), "{l:?}");
+    let md = hover_at(&mut c, &post, &text, "'author_id' => 'Author'", 3);
+    assert!(md.contains("author_id") && md.contains("int"), "{md}");
+    let d = definition_at(&mut c, &post, &text, "[['title', 'body']", "[['ti".len());
+    assert!(d.iter().any(|u| u.contains("m240101_000000_create_user_and_post")), "{d:?}");
+    let l = complete_at(&mut c, &post, &text, "'required'", 1);
+    assert!(l.contains(&"required".to_string()) && l.contains(&"email".to_string()), "{l:?}");
+
+    let diags = codes(&c.diagnostics(&post, 1));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].starts_with("unknown-attribute:") && diags[0].contains("titel"), "{diags:?}");
+
+    // `$form->field($model, '...')` in a view with `@var`.
+    let view = root.join("views/site/contact.php");
+    let vtext = c.open(&view);
+    let l = complete_at(&mut c, &view, &vtext, "field($model, 'email')", "field($model, '".len());
+    assert!(l.contains(&"email".to_string()) && l.contains(&"name".to_string()), "{l:?}");
+    let l = complete_at(&mut c, &view, &vtext, "['site/contact']", "['".len());
+    assert!(l.contains(&"site/contact".to_string()), "{l:?}");
+    // The server sends nothing for a clean file it never reported on.
+    let view_uri = uri(&view);
+    assert!(
+        !c.notes.iter().any(|n| n["params"]["uri"] == view_uri.as_str()
+            && n["params"]["diagnostics"].as_array().is_some_and(|d| !d.is_empty())),
+        "clean view got diagnostics"
+    );
+
+    // `$post->` gets columns and relations that the class does not declare.
+    let user = root.join("models/User.php");
+    let utext = c.open(&user);
+    let pos = position_of(&utext, "$this->auth_key;", "$this->".len());
+    let l =
+        labels(&c.request("textDocument/completion", json!({"textDocument": {"uri": uri(&user)}, "position": pos})));
+    for m in ["auth_key", "username", "posts"] {
+        assert!(l.contains(&m.to_string()), "{m} missing: {l:?}");
+    }
+    c.shutdown();
+}
+
+/// Copies a fixture into a fresh temporary folder.
+fn temp_copy(name: &str) -> PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                copy(&p, &to.join(e.file_name()));
+            } else {
+                std::fs::copy(&p, to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("yii2-lsp-test-{}-{stamp}", std::process::id()));
+    copy(&fixture(name), &dir);
+    dir
+}
+
+#[test]
+fn stub_file_is_written() {
+    let root = temp_copy("basic");
+    let mut c = Client::start();
+    c.options = json!({});
+    c.initialize(&root);
+    let file = root.join(".yii2-lsp/_ide_helper.php");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stub = std::fs::read_to_string(&file).expect("stub file");
+    assert!(stub.contains("@property \\app\\components\\Settings $settings"), "{stub}");
+    assert!(stub.contains("@property \\app\\models\\User|null $identity"), "{stub}");
+    assert!(stub.contains("class Yii extends \\yii\\BaseYii"), "{stub}");
+    assert_eq!(std::fs::read_to_string(root.join(".yii2-lsp/.gitignore")).unwrap(), "*\n");
+    c.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
 }

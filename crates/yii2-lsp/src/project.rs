@@ -4,12 +4,14 @@
 
 use crate::eval::{is_vendor_path, normalize, AliasCall, AppCreation, Evaluator, Origin, PhpArray, Value};
 use crate::glob;
+use crate::index::{Autoload, ClassIndex};
 use crate::php::{self, NameScope};
 use crate::settings::{AppSettings, Settings, SETTINGS_FILE};
 use crate::version::{self, FileVersion, VersionSet};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const ROOT_SCAN_DEPTH: usize = 5;
 const ENTRY_SCAN_DEPTH: usize = 4;
@@ -73,6 +75,9 @@ pub struct App {
     pub aliases: BTreeMap<String, Alias>,
     pub missing_files: Vec<PathBuf>,
     pub notes: Vec<String>,
+    /// The merged application config, as read statically.
+    #[serde(skip)]
+    pub config: PhpArray,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -84,6 +89,9 @@ pub struct Root {
     #[serde(skip)]
     pub settings: Settings,
     pub notes: Vec<String>,
+    /// Classes of the project and (on demand) of `vendor/`.
+    #[serde(skip)]
+    pub index: Arc<ClassIndex>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -284,7 +292,15 @@ impl Root {
 fn build_root(dir: &Path, settings: Settings, deps: &mut BTreeSet<PathBuf>) -> Root {
     let versions = version::detect_root_versions(dir);
     let enabled = settings.enabled.unwrap_or(true);
-    let mut root = Root { path: dir.to_path_buf(), versions, enabled, apps: vec![], settings, notes: vec![] };
+    let mut root = Root {
+        path: dir.to_path_buf(),
+        versions,
+        enabled,
+        apps: vec![],
+        settings,
+        notes: vec![],
+        index: Arc::new(ClassIndex::default()),
+    };
     if !root.enabled || !root.versions.yii2 {
         return root;
     }
@@ -339,6 +355,13 @@ fn build_root(dir: &Path, settings: Settings, deps: &mut BTreeSet<PathBuf>) -> R
     }
     dedupe_names(&mut apps);
     root.apps = apps;
+    let mut autoload = Autoload::read(dir);
+    for app in &root.apps {
+        let aliases: BTreeMap<String, String> =
+            app.aliases.iter().filter_map(|(k, a)| Some((k.clone(), a.value.clone()?))).collect();
+        autoload.add_alias_roots(&aliases);
+    }
+    root.index = Arc::new(ClassIndex::build(dir, autoload));
     root
 }
 
@@ -706,6 +729,7 @@ fn app_from_creation(
         aliases,
         missing_files: missing.iter().cloned().collect(),
         notes,
+        config: config.clone(),
     }
 }
 
