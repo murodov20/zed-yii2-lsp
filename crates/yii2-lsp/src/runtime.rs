@@ -169,10 +169,16 @@ pub fn capture(root: &Path, entry: &Path, php: &PhpSettings) -> Result<Captured,
         std::fs::write(&helper, HELPER_SOURCE).map_err(|e| e.to_string())?;
     }
     let (program, pre) = php.command.split_first().ok_or("php.command is empty")?;
+    let prepend = to_php(&helper, &php.path_map);
+    if prepend.contains('"') {
+        return Err(format!("{prepend}: the path contains a double quote"));
+    }
     let mut cmd = Command::new(program);
     cmd.args(pre)
         .arg("-d")
-        .arg(format!("auto_prepend_file={}", to_php(&helper, &php.path_map)))
+        // Quoted: unquoted ini values treat `~` (Windows short names), `!`, `|`
+        // and `&` as operators.
+        .arg(format!("auto_prepend_file=\"{prepend}\""))
         .arg("-d")
         .arg("display_errors=stderr")
         .arg(to_php(entry, &php.path_map))
