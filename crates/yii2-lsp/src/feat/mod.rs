@@ -2,6 +2,7 @@
 //! that owns that kind of place.
 
 pub mod aliases;
+pub mod i18n;
 pub mod infer;
 pub mod models;
 pub mod params;
@@ -21,6 +22,7 @@ enum Meaning {
     View(views::ViewBase),
     Param(params::ParamRef),
     Route(routes::RouteKind),
+    T(i18n::TRef),
     Attr(models::AttrRef),
     Alias,
 }
@@ -31,6 +33,9 @@ fn meaning(ctx: &Ctx, sc: &StringContext) -> Option<Meaning> {
     }
     if let Some(r) = params::detect(ctx, sc) {
         return Some(Meaning::Param(r));
+    }
+    if let Some(r) = i18n::detect(ctx, sc) {
+        return Some(Meaning::T(r));
     }
     if let Some(r) = routes::detect(ctx, sc) {
         return Some(Meaning::Route(r));
@@ -50,6 +55,7 @@ pub fn complete(ctx: &Ctx, offset: usize) -> Vec<Item> {
             Some(Meaning::View(b)) => views::complete(ctx, &sc, &b),
             Some(Meaning::Param(r)) => params::complete(ctx, &sc, &r),
             Some(Meaning::Route(r)) => routes::complete(ctx, &sc, &r),
+            Some(Meaning::T(r)) => i18n::complete(ctx, &sc, &r),
             Some(Meaning::Attr(r)) => models::complete(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::complete(ctx, &sc.lit, false),
             None => vec![],
@@ -77,6 +83,7 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
             Meaning::View(b) => views::hover(ctx, &sc, &b),
             Meaning::Param(r) => params::hover(ctx, &sc, &r),
             Meaning::Route(r) => routes::hover(ctx, &sc, &r),
+            Meaning::T(r) => i18n::hover(ctx, &sc, &r),
             Meaning::Attr(r) => models::hover(ctx, &sc, &r),
             Meaning::Alias => aliases::hover(ctx, &sc.lit),
         }?;
@@ -94,6 +101,7 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
             Some(Meaning::View(b)) => views::definition(ctx, &sc, &b),
             Some(Meaning::Param(r)) => params::definition(ctx, &sc, &r),
             Some(Meaning::Route(r)) => routes::definition(ctx, &sc, &r),
+            Some(Meaning::T(r)) => i18n::definition(ctx, &sc, &r),
             Some(Meaning::Attr(r)) => models::definition(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::definition(ctx, &sc.lit, offset),
             None => vec![],
@@ -116,6 +124,7 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
     let mut out = views::diagnostics(ctx);
     out.extend(params::diagnostics(ctx));
     out.extend(routes::diagnostics(ctx));
+    out.extend(i18n::diagnostics(ctx));
     out.extend(models::diagnostics(ctx));
     out
 }

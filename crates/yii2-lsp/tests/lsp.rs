@@ -477,3 +477,27 @@ fn stub_file_is_written() {
     c.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn translations() {
+    let root = fixture("basic");
+    let mut c = Client::start();
+    c.options = json!({"stubs": {"write": false}, "diagnostics": {"missing-translation": "warning"}});
+    c.initialize(&root);
+    let view = root.join("views/site/index.php");
+    let text = c.open(&view);
+
+    let l = complete_at(&mut c, &view, &text, "Yii::t('app', 'Hello')", "Yii::t('".len());
+    assert!(l.contains(&"app".to_string()), "{l:?}");
+    let l = complete_at(&mut c, &view, &text, "Yii::t('app', 'Hello')", "Yii::t('app', '".len());
+    assert!(l.contains(&"Hello".to_string()) && l.contains(&"Contact us".to_string()), "{l:?}");
+    let md = hover_at(&mut c, &view, &text, "'Hello'", 2);
+    assert!(md.contains("Salom") && md.contains("Привет"), "{md}");
+    let d = definition_at(&mut c, &view, &text, "'Hello'", 2);
+    assert_eq!(d.len(), 2, "{d:?}");
+
+    let diags = codes(&c.diagnostics(&view, 1));
+    assert_eq!(diags.len(), 1, "{diags:?}");
+    assert!(diags[0].starts_with("missing-translation:") && diags[0].contains("ru"), "{diags:?}");
+    c.shutdown();
+}
