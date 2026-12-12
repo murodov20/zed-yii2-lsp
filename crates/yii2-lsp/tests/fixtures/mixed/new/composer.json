@@ -1,0 +1,7 @@
+{
+    "require": {
+        "yiisoft/yii-runner-http": "^3.0",
+        "yiisoft/config": "^1.5",
+        "yiisoft/di": "^1.2"
+    }
+}

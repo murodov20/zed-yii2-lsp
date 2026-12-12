@@ -1,0 +1,11 @@
+{
+    "name": "acme/custom-app",
+    "require": {
+        "yiisoft/yii2": "^2.0.53"
+    },
+    "autoload": {
+        "psr-4": {
+            "acme\\": "src/"
+        }
+    }
+}

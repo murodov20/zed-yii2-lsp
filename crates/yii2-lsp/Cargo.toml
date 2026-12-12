@@ -1,0 +1,20 @@
+[package]
+name = "yii2-lsp"
+version = "0.1.0"
+description = "Language server for the Yii 2 PHP framework"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "yii2-lsp"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel = "0.5"
+lsp-server = "0.10"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tree-sitter = "0.25"
+tree-sitter-php = "0.25"

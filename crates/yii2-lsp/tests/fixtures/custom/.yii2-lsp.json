@@ -1,0 +1,9 @@
+{
+    "exclude": ["legacy-scripts/**"],
+    "components": {
+        "cache": "yii\\redis\\Cache"
+    },
+    "aliases": {
+        "@uploads": "storage/uploads"
+    }
+}

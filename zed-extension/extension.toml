@@ -1,0 +1,13 @@
+id = "yii2"
+name = "Yii 2"
+version = "0.1.0"
+schema_version = 1
+authors = ["zed-yii2-lsp contributors"]
+description = "Yii 2 framework support (Yii::$app components, project-aware) next to your PHP language server."
+repository = "https://github.com/murodov20/zed-yii2-lsp"
+
+# An extra server for PHP files. It does not replace phpactor/Intelephense:
+# Zed's PHP default `language_servers` list ends with "...", which enables it.
+[language_servers.yii2]
+name = "Yii2"
+languages = ["PHP"]

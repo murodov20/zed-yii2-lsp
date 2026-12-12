@@ -1,3 +1,283 @@
 # zed-yii2-lsp
 
-A language server for the Yii 2 PHP framework and a Zed extension that runs it.
+A language server for the [Yii 2](https://www.yiiframework.com/) PHP framework, plus a
+[Zed](https://zed.dev) extension that runs it.
+
+It runs **next to** your normal PHP language server (phpactor, Intelephense, ...) and only
+adds what those servers cannot know: the components configured for your Yii 2
+applications. It is quiet everywhere else.
+
+## What it does
+
+All features answer only in Yii 2 files and only at Yii-specific places. Everywhere
+else the server returns nothing, so your PHP server's answers are the only ones you see.
+
+**Project model**
+
+- **Finds your Yii 2 applications** by reading entry scripts (`web/index.php`, `yii`) and
+  config files statically: basic and advanced templates, several applications in one
+  repository, custom application classes, `ArrayHelper::merge()`, `require`, `__DIR__`,
+  `::class`, `$config['components'][...] = ...`, `if (YII_ENV_DEV)` blocks (marked as
+  conditional), `UnsetArrayValue`, `Yii::setAlias()`, extension aliases.
+- **Keeps Yii 1, Yii 2 and Yii 3 apart.** Each composer root is checked (`composer.lock`,
+  `vendor/composer/installed.json`, `composer.json`, Yii 1 framework copies). Files in a
+  Yii 1 or Yii 3 part of the repository get nothing from this server, even if they contain
+  `Yii::$app`. When unsure, the server stays silent.
+- **Class index** of your project (and, on demand, of `vendor/` via composer autoload):
+  properties, setters, `@property` tags, relations (`hasOne`/`hasMany`), and database
+  tables replayed from your migrations (`createTable`, `addColumn`, `dropColumn`, ...).
+
+**Completion, hover and go to definition** (with document links and diagnostics where it
+helps):
+
+| Where | What |
+| --- | --- |
+| `Yii::$app->...` | components from your config (class, config file and line) |
+| `$this->render('...')`, `renderPartial`, `renderAjax`, layouts, `mailer->compose()` | view files; missing view warning and a quick fix that creates the view with `@var` tags |
+| `Url::to(['site/...'])`, `redirect`, `Html::a`, `errorAction`, URL rules, `AccessControl` `only`/`except` | routes from controllers, modules and `controllerMap` |
+| `Yii::$app->params['...']`, `ArrayHelper::getValue($params, 'a.b')` | params keys with their values |
+| `'@alias/...'` strings | aliases and the files below them |
+| `rules()`, `attributeLabels()`, `scenarios()`, `$form->field($model, '...')`, `Html::active*()`, `where([...])`, `with('...')`, `DetailView`/`GridView` | model attributes, columns from migrations, relations; validator names and scenarios |
+| `$model->...` | columns, relations and getters that the class does not declare itself |
+| `Yii::t('category', 'message')` | categories and messages from `PhpMessageSource` files, translations on hover |
+| `Alert::widget([...])`, `new Foo([...])`, `['class' => Foo::class, ...]`, component configs, validator options in `rules()`, app config keys | properties and setters you can configure |
+| `->can('...')`, `'roles' => [...]`, `$auth->getRole('...')` | RBAC roles and permissions created in migrations or `rbac/items.php` |
+| `AssetBundle::$css`, `$js`, `$depends` | asset files and bundles |
+| `'class' => '...'`, `'identityClass' => '...'`, `Yii::createObject('...')` | class names written as strings |
+
+**Workspace symbols**: components, routes, tables, params, aliases and RBAC items.
+
+**IDE helper stubs**: the server writes `.yii2-lsp/_ide_helper.php` (with a `.gitignore`
+that ignores the folder) so that phpactor or Intelephense know the type of each
+`Yii::$app->component` and of `Yii::$app->user->identity`. It is never loaded by your
+application, it is rewritten only when your config changes, and it declares `class Yii`
+only if your project does not have its own. Turn it off with `"stubs": {"write": false}`;
+then the code action on `Yii::$app` creates it on demand.
+
+### Diagnostics
+
+Each diagnostic has a code. Set its severity (`error`, `warning`, `info`, `hint`) or
+`off` in `diagnostics`:
+
+| Code | Default | When |
+| --- | --- | --- |
+| `view-not-found` | warning | a rendered view file does not exist |
+| `unknown-route` | warning | a route matches no controller action (only when all controllers could be read) |
+| `unknown-attribute` | warning | an attribute or relation the model does not have (only when the model and its table are fully known) |
+| `unknown-property` | warning | a config key the class can't set (only when the whole class hierarchy is known and has no custom `__set`) |
+| `unknown-class` | warning | a class string that composer autoload covers but no file defines |
+| `missing-config-file` | warning, hint for `*-local.php` | a config `require`s a file that does not exist |
+| `asset-not-found` | warning | a css/js file of an asset bundle is missing |
+| `missing-translation` | hint | a message has no translation in some language |
+| `unknown-param` | off | a params key that is not configured |
+| `unknown-rbac-item` | off | an RBAC name that no migration or `items.php` creates |
+
+```json
+{ "diagnostics": { "unknown-route": "off", "missing-translation": "info" } }
+```
+
+### Commands
+
+- `yii2.generateStubs`: write the IDE helper file now.
+- `yii2.reloadProject`: read the project again.
+- `yii2.showFileContext`: show the Yii version and applications of a file.
+
+### Optional: let PHP read dynamic config (layer 2)
+
+Some configs are built at run time (from JSON files, environment, databases). The static
+reader skips those parts. If you allow it, the server can run your entry script with PHP
+to read the final config:
+
+```json
+{
+  "php": {
+    "enabled": true,
+    "command": ["php"],
+    "timeoutMs": 10000,
+    "pathMap": {}
+  }
+}
+```
+
+This **runs your project's bootstrap code** (entry script, config files and what they
+include), so it is off by default. The server puts a helper before the entry script
+(`-d auto_prepend_file=.yii2-lsp/capture.php`) that replaces `yii\base\Application`, so
+the application only reports its config and exits: no request is handled and no console
+command runs. For Docker, use for example
+`"command": ["docker", "compose", "exec", "-T", "app", "php"]` and
+`"pathMap": {"/home/me/project": "/app"}`. Problems are reported in the server log; the
+static result is kept.
+
+### Playing nicely with other PHP servers
+
+- In a project without Yii 2 the server announces **no features at all**.
+- It never announces rename, document symbols/outline, document highlight or formatting
+  (Zed sends those to the first PHP server only, and they belong to phpactor/Intelephense).
+- It answers only at the Yii-specific places listed above.
+- The only files it writes are in `.yii2-lsp/` (stubs and, with `php.enabled`, the
+  capture helper). Intelephense may report the stub's `class Yii` as a duplicate of
+  `vendor/yiisoft/yii2/Yii.php`; that warning is harmless. If it bothers you, exclude
+  `**/vendor/yiisoft/yii2/Yii.php` in Intelephense or set `"stubs": {"write": false}`.
+
+## Install in Zed (dev extension)
+
+The extension is not in the Zed extension registry yet.
+
+1. Install the server binary (Rust toolchain needed):
+
+   ```sh
+   cargo install --git https://github.com/murodov20/zed-yii2-lsp yii2-lsp
+   ```
+
+   Make sure `~/.cargo/bin` is on the `PATH` Zed sees. (Once there is a GitHub release,
+   the extension downloads the binary itself.)
+
+2. Install the Rust target the extension needs:
+
+   ```sh
+   rustup target add wasm32-wasip2
+   ```
+
+3. Clone this repository. In Zed run **zed: install dev extension** and pick the
+   `zed-extension` folder.
+
+4. Open a Yii 2 project. Zed's PHP `language_servers` default ends with `"..."`, which
+   enables extra servers like this one. If you set your own list, add `"yii2"`:
+
+   ```json
+   {
+     "languages": {
+       "PHP": {
+         "language_servers": ["phpactor", "yii2", "..."]
+       }
+     }
+   }
+   ```
+
+Optional Zed settings:
+
+```json
+{
+  "lsp": {
+    "yii2": {
+      "binary": { "path": "/path/to/yii2-lsp" },
+      "initialization_options": {
+        "logLevel": "debug",
+        "env": { "YII_ENV": "dev" },
+        "diagnostics": { "unknown-route": "off" },
+        "stubs": { "write": true }
+      }
+    }
+  }
+}
+```
+
+Logs go to Zed's language server log (**dev: open language server logs**).
+
+## Project settings: `.yii2-lsp.json`
+
+Put this file in a project root (next to `composer.json`) when detection needs help. The
+same keys work in `lsp.yii2.initialization_options`; the file wins for its directory.
+
+```json
+{
+  "enabled": true,
+  "include": ["src/**", "config/**"],
+  "exclude": ["legacy-scripts/**"],
+  "versionOverrides": { "old/**": "yii1", "tools/**": "none" },
+  "env": { "YII_ENV": "dev" },
+  "components": { "cache": "yii\\redis\\Cache" },
+  "aliases": { "@uploads": "storage/uploads" },
+  "applications": [
+    {
+      "name": "api",
+      "type": "web",
+      "class": "app\\api\\Application",
+      "paths": ["api"],
+      "bootstrap": ["common/config/bootstrap.php"],
+      "config": ["common/config/main.php", "api/config/main.php"]
+    }
+  ]
+}
+```
+
+- `include` / `exclude`: globs (`**`, `*`, `?`) relative to the file's directory.
+- `versionOverrides`: glob to `yii1`, `yii2`, `yii3`, `mixed` or `none`.
+- `env`: constants used to decide `if (YII_ENV_DEV)` style branches.
+- `components`, `aliases`: added to every application of the project.
+- `applications`: an entry with the same name as a detected application replaces it;
+  others are added.
+
+## See what the server sees
+
+```sh
+yii2-lsp inspect path/to/project
+yii2-lsp inspect path/to/project --file path/to/project/controllers/SiteController.php
+```
+
+prints the detected roots, Yii versions, applications, components, aliases and, with
+`--file`, which version and applications a file belongs to and why.
+
+## Not done yet
+
+- Code lens, find references, inlay hints, rename of routes/views via a command, Zed
+  tasks for `yii` console commands, Gii integration, reading the schema from a live
+  database, and event name completion.
+- Layer 2 (PHP) reads applications that have an entry script; template-only
+  applications are read statically.
+- The extension has been built for `wasm32-wasip2` and tested over LSP, but has not yet
+  been tried inside a running Zed.
+
+## Repository layout
+
+- `crates/yii2-lsp`: the language server (Rust, LSP over stdio).
+- `crates/yii2-lsp/tests/fixtures`: basic, advanced, custom, mixed Yii 1/2/3, vendored and
+  dynamic projects used by the tests.
+- `zed-extension`: the Zed extension (Rust, compiled to WebAssembly).
+- `scripts/check-licenses.sh`: fails if any dependency is not permissively licensed.
+
+Development:
+
+```sh
+cargo test
+cargo clippy --all-targets
+(cd zed-extension && cargo build --release --target wasm32-wasip2)
+./scripts/check-licenses.sh
+```
+
+## License
+
+MIT, see [LICENSE](LICENSE). All dependencies are MIT, Apache-2.0 or similarly
+permissive licenses; `scripts/check-licenses.sh` checks this in CI.
+
+---
+
+## O'zbekcha
+
+**zed-yii2-lsp** — Yii 2 uchun til serveri va Zed kengaytmasi. U phpactor yoki
+Intelephense o'rniga emas, ular bilan **birga** ishlaydi va faqat ular bilmaydigan narsani
+qo'shadi: `Yii::$app` komponentlari, view fayllari, route'lar, params, alias'lar, model
+atributlari (migratsiyalardan), `Yii::t` tarjimalari, widget va komponent sozlamalari
+kalitlari, RBAC nomlari, asset fayllari.
+
+- Yii 1, Yii 2 va Yii 3 bitta repoda bo'lsa ham bir-biriga aralashmaydi: Yii 1 va Yii 3
+  fayllarida server hech narsa qilmaydi. Ishonchi komil bo'lmasa, jim turadi.
+- Odatda loyihadagi PHP kodini ishga tushirmaydi, konfiguratsiyani statik o'qiydi.
+  `"php": {"enabled": true}` yoqilsa, dinamik konfiguratsiyani o'qish uchun entry
+  skriptni ishga tushiradi (ilova so'rovni bajarmaydi).
+- Yii 2 bo'lmagan loyihada hech qanday imkoniyat e'lon qilmaydi.
+- Faqat `.yii2-lsp/` papkasiga yozadi (`Yii::$app` turlari uchun stub fayl).
+- Har bir diagnostikani `diagnostics` sozlamasida o'chirish yoki darajasini o'zgartirish
+  mumkin.
+
+O'rnatish (dev extension):
+
+1. `cargo install --git https://github.com/murodov20/zed-yii2-lsp yii2-lsp`
+2. `rustup target add wasm32-wasip2`
+3. Reponi klon qiling, Zed'da **zed: install dev extension** buyrug'ini ishga tushirib,
+   `zed-extension` papkasini tanlang.
+4. Agar PHP uchun `language_servers` ro'yxatini o'zingiz yozgan bo'lsangiz, unga `"yii2"`
+   qo'shing.
+
+Loyihaga moslash uchun `.yii2-lsp.json` faylidan foydalaning (yuqoridagi namuna).
+Server nimani ko'rayotganini bilish uchun: `yii2-lsp inspect <papka>`.

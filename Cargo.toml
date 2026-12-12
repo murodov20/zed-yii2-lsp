@@ -1,0 +1,9 @@
+[workspace]
+resolver = "2"
+members = ["crates/yii2-lsp"]
+exclude = ["zed-extension"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/murodov20/zed-yii2-lsp"
