@@ -45,6 +45,25 @@ helps):
 | `AssetBundle::$css`, `$js`, `$depends` | asset files and bundles |
 | `'class' => '...'`, `'identityClass' => '...'`, `Yii::createObject('...')` | class names written as strings |
 
+**Views that depend on a condition.** Nothing is run, and `if`/`else` is not decided:
+every value the code may produce is kept, and go to definition returns all the view
+files that exist, so Zed shows a list to pick from.
+
+- A `getViewPath()` override (in the controller, a base controller, a trait or a widget)
+  gives one view folder per `return`. `parent::getViewPath()`, `$this->id`,
+  `$this->module->getViewPath()`, `Yii::getAlias()`, `__DIR__`, `dirname()`, class
+  constants, local variables and `.=` are understood. `setViewPath()` and
+  `$this->viewPath = ...` add their folders too.
+- The view name in `render()` may be a ternary, `?:`, `??`, `match`, a variable assigned
+  in several branches (`switch` cases included), a concatenation, `sprintf('%s', ...)`
+  or an interpolated string. Each branch's string is a view name with its own completion
+  and go to definition; on a variable, go to definition lists every file it may render.
+- A part that is only known at run time (a database value, a method call) drops just the
+  candidates that need it; the others are still offered.
+- `view-not-found` is reported only when none of the candidates exists and every value
+  is known, and the quick fix offers one "Create view" per candidate folder (in the
+  order the code returns them). At most 32 candidates are kept for one place.
+
 **Workspace symbols**: components, routes, tables, params, aliases and RBAC items.
 
 **IDE helper stubs**: the server writes `.yii2-lsp/_ide_helper.php` (with a `.gitignore`
@@ -61,7 +80,7 @@ Each diagnostic has a code. Set its severity (`error`, `warning`, `info`, `hint`
 
 | Code | Default | When |
 | --- | --- | --- |
-| `view-not-found` | warning | a rendered view file does not exist |
+| `view-not-found` | warning | a rendered view file does not exist (in any of the possible view folders) |
 | `unknown-route` | warning | a route matches no controller action (only when all controllers could be read) |
 | `unknown-attribute` | warning | an attribute or relation the model does not have (only when the model and its table are fully known) |
 | `unknown-property` | warning | a config key the class can't set (only when the whole class hierarchy is known and has no custom `__set`) |
@@ -231,8 +250,8 @@ prints the detected roots, Yii versions, applications, components, aliases and, 
 ## Repository layout
 
 - `crates/yii2-lsp`: the language server (Rust, LSP over stdio).
-- `crates/yii2-lsp/tests/fixtures`: basic, advanced, custom, mixed Yii 1/2/3, vendored and
-  dynamic projects used by the tests.
+- `crates/yii2-lsp/tests/fixtures`: basic, advanced, custom, mixed Yii 1/2/3, vendored,
+  dynamic and conditional view path projects used by the tests.
 - `zed-extension`: the Zed extension (Rust, compiled to WebAssembly).
 - `scripts/check-licenses.sh`: fails if any dependency is not permissively licensed.
 
@@ -266,6 +285,10 @@ kalitlari, RBAC nomlari, asset fayllari.
   `"php": {"enabled": true}` yoqilsa, dinamik konfiguratsiyani o'qish uchun entry
   skriptni ishga tushiradi (ilova so'rovni bajarmaydi).
 - Yii 2 bo'lmagan loyihada hech qanday imkoniyat e'lon qilmaydi.
+- `getViewPath()` yoki `render()` dagi view nomi shartga bog'liq bo'lsa, `if`/`else`
+  hisoblanmaydi: hamma mumkin bo'lgan variantlar yig'iladi va "ta'rifga o'tish" mavjud
+  bo'lgan barcha view fayllarini qaytaradi, Zed esa ro'yxatdan tanlatadi. Faqat runtime'da
+  ma'lum bo'ladigan qism o'z variantini tashlab yuboradi, qolganlari ko'rsatiladi.
 - Faqat `.yii2-lsp/` papkasiga yozadi (`Yii::$app` turlari uchun stub fayl).
 - Har bir diagnostikani `diagnostics` sozlamasida o'chirish yoki darajasini o'zgartirish
   mumkin.
