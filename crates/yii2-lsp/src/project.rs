@@ -34,6 +34,8 @@ pub enum ComponentSource {
     Config,
     /// From `.yii2-lsp.json` / initialization options.
     Settings,
+    /// Reported by PHP when running the entry script (`php.enabled`).
+    Runtime,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -318,6 +320,10 @@ fn build_root(dir: &Path, settings: Settings, deps: &mut BTreeSet<PathBuf>) -> R
     }
     if apps.is_empty() {
         root.notes.push("no application found (library mode): only Yii core knowledge is used".into());
+    }
+    let php = root.settings.php_settings();
+    if php.enabled {
+        crate::runtime::enrich(dir, &mut apps, &php, &mut root.notes);
     }
     for app in &mut apps {
         for (name, alias) in &ext_aliases {

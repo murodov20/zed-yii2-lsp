@@ -158,3 +158,64 @@ fn no_yii2_means_no_features() {
     let ws = build("mixed/legacy");
     assert!(!ws.has_yii2());
 }
+
+fn has_php() -> bool {
+    std::process::Command::new("php").arg("-v").output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// Copies a fixture into a fresh temporary folder.
+fn temp_copy(name: &str) -> PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                copy(&p, &to.join(e.file_name()));
+            } else {
+                std::fs::copy(&p, to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("yii2-lsp-model-{}-{stamp}", std::process::id()));
+    copy(&fixture(name), &dir);
+    dir
+}
+
+#[test]
+fn php_layer_fills_dynamic_config() {
+    // Static only: the components are unknown.
+    let ws = build("dynamic");
+    let app = &ws.roots[0].apps[0];
+    assert!(!app.components.contains_key("queue"));
+
+    if !has_php() {
+        eprintln!("php not found, skipping the layer-2 part");
+        return;
+    }
+    let dir = temp_copy("dynamic");
+    let settings = Settings::from_json(&serde_json::json!({"php": {"enabled": true}})).unwrap();
+    let ws = Workspace::build(std::slice::from_ref(&dir), &settings);
+    let root = &ws.roots[0];
+    assert!(root.notes.iter().all(|n| !n.starts_with("php:")), "{:?}", root.notes);
+    let app = &root.apps[0];
+    assert_eq!(app.components["queue"].class.as_deref(), Some("app\\components\\Queue"));
+    assert_eq!(app.components["search"].class.as_deref(), Some("app\\components\\Search"));
+    assert_eq!(app.components["queue"].source, ComponentSource::Runtime);
+    assert_eq!(app.aliases["@storage"].value.as_deref(), Some("/srv/storage"));
+    assert!(dir.join(".yii2-lsp/capture.php").is_file());
+
+    // A broken entry script is reported, not fatal.
+    let entry = dir.join("web/index.php");
+    let good = std::fs::read_to_string(&entry).unwrap();
+    std::fs::write(&entry, good.replace("(new yii", "throw new Exception('boom');\n(new yii")).unwrap();
+    let ws = Workspace::build(std::slice::from_ref(&dir), &settings);
+    assert!(ws.roots[0].notes.iter().any(|n| n.starts_with("php:")), "{:?}", ws.roots[0].notes);
+
+    // Timeout.
+    std::fs::write(&entry, good.replace("(new yii", "sleep(5);\n(new yii")).unwrap();
+    let slow = Settings::from_json(&serde_json::json!({"php": {"enabled": true, "timeoutMs": 300}})).unwrap();
+    let ws = Workspace::build(std::slice::from_ref(&dir), &slow);
+    assert!(ws.roots[0].notes.iter().any(|n| n.contains("did not finish")), "{:?}", ws.roots[0].notes);
+    let _ = std::fs::remove_dir_all(&dir);
+}
