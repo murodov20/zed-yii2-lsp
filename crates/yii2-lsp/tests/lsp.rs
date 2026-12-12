@@ -473,6 +473,9 @@ fn stub_file_is_written() {
     assert!(stub.contains("@property \\app\\components\\Settings $settings"), "{stub}");
     assert!(stub.contains("@property \\app\\models\\User|null $identity"), "{stub}");
     assert!(stub.contains("class Yii extends \\yii\\BaseYii"), "{stub}");
+    assert!(stub.contains("@return T") && stub.contains("public static function createObject("), "{stub}");
+    let meta = std::fs::read_to_string(root.join(".yii2-lsp/.phpstorm.meta.php")).expect("meta file");
+    assert!(meta.contains("override(\\yii\\BaseYii::createObject(0), map(['' => '@']));"), "{meta}");
     assert_eq!(std::fs::read_to_string(root.join(".yii2-lsp/.gitignore")).unwrap(), "*\n");
     c.shutdown();
     let _ = std::fs::remove_dir_all(&root);
@@ -624,5 +627,60 @@ fn conditional_view_path_lists_every_candidate() {
     assert_eq!(d.len(), 2, "{d:?}");
     let diags = codes(&c.diagnostics(&ctl, 2));
     assert_eq!(diags.iter().filter(|d| d.starts_with("view-not-found:")).count(), 2, "{diags:?}");
+    c.shutdown();
+}
+
+#[test]
+fn moving_a_view_updates_render_names() {
+    let root = fixture("moves");
+    let mut c = Client::start();
+    let init = c.initialize(&root);
+    let ops = &init["capabilities"]["workspace"]["fileOperations"];
+    assert!(ops["willRename"]["filters"].as_array().is_some_and(|f| f.len() == 2), "{ops}");
+    assert!(ops["didRename"].is_object(), "{ops}");
+
+    // An open buffer with unsaved text is read instead of the file on disk.
+    let ctl = root.join("controllers/SiteController.php");
+    let text = std::fs::read_to_string(&ctl).unwrap().replace("renderPartial('_item'", "renderPartial( '_item'");
+    c.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri(&ctl), "languageId": "php", "version": 1, "text": text}}),
+    );
+    let params = json!({"files": [{
+        "oldUri": uri(&root.join("views/site/_item.php")),
+        "newUri": uri(&root.join("views/site/_row.php")),
+    }]});
+    let edit = c.request_until("workspace/willRenameFiles", params);
+    let changes = &edit["changes"];
+    let ctl_edits = changes[uri(&ctl)].as_array().expect("controller edits");
+    assert_eq!(ctl_edits.len(), 1, "{edit}");
+    assert_eq!(ctl_edits[0]["newText"], "_row");
+    let line = ctl_edits[0]["range"]["start"]["line"].as_u64().unwrap() as usize;
+    let col = ctl_edits[0]["range"]["start"]["character"].as_u64().unwrap() as usize;
+    assert_eq!(&text.lines().nth(line).unwrap()[col..col + 5], "_item", "{edit}");
+    let index = root.join("views/site/index.php");
+    assert_eq!(changes[uri(&index)][0]["newText"], "_row", "{edit}");
+
+    // A file that no view name points to: no edit.
+    let params = json!({"files": [{
+        "oldUri": uri(&root.join("config/web.php")),
+        "newUri": uri(&root.join("config/main.php")),
+    }]});
+    assert!(c.request("workspace/willRenameFiles", params).is_null());
+    c.notify("workspace/didRenameFiles", json!({"files": []}));
+    c.shutdown();
+}
+
+#[test]
+fn active_query_types_on_hover() {
+    let root = fixture("types");
+    let mut c = Client::start();
+    c.initialize(&root);
+    let ctl = root.join("controllers/PostController.php");
+    let text = c.open(&ctl);
+    let pos = position_of(&text, "->recent()->one()", "->recent()->o".len());
+    let h = c.request_until("textDocument/hover", json!({"textDocument": {"uri": uri(&ctl)}, "position": pos}));
+    let md = h["contents"]["value"].as_str().unwrap_or_default();
+    assert!(md.contains("`\\app\\models\\Post|null`"), "{h}");
     c.shutdown();
 }

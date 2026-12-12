@@ -513,7 +513,7 @@ impl ClassIndex {
     }
 }
 
-fn collect_php_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+pub(crate) fn collect_php_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     if depth > 12 || out.len() >= MAX_SCAN_FILES {
         return;
     }
