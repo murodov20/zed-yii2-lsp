@@ -76,7 +76,7 @@ server can work out:
   `Yii::createObject(['class' => Foo::class, ...])` and `Yii::$container->get(Foo::class)`
   are a `Foo`.
 
-Member completion after `->` stays with phpactor/Intelephense. To let them know these
+Member completion after `->` stays with phpactor/Intelephense (view files aside, see below). To let them know these
 types too:
 
 - Yii 2.0.53 and newer already describe `find()`, `one()`, `all()` and `createObject()`
@@ -102,6 +102,40 @@ outside Zed (in a terminal or by git) are not seen; then the `view-not-found` qu
 "use moved view" points the name to the file when exactly one view in the project has
 that file name.
 
+**Inside view files.** The server reads which code renders each view (controllers,
+widgets, other views, any `ViewContextInterface` that calls `render()`, `renderPartial()`,
+`renderAjax()` or `renderFile()`), and from that it knows:
+
+- `$this`: the application's `view` component class from your config
+  (`components.view.class`), else `yii\web\View`. Its members (protected ones too, since
+  a view runs inside `View`) are offered after `$this->`, with hover and go to definition.
+- `$this->context`: the controller or widget that renders the view. A view rendered from
+  another view with `$this->render()` keeps the outer view's context, followed through
+  nested views (with a depth limit and protection against views that render each other).
+  When several callers render the view, members of all of them are offered and hover on
+  `context` lists who renders it; go to definition opens the class. A layout nobody
+  renders by name gets the application's controller class.
+- Variables passed in `$params` (`['post' => $post]` or `compact('post')`): their types,
+  unioned across callers. `$post->` offers the class members, hover shows the type and
+  which calls pass it, and go to definition on `$post` lists those calls.
+- Code actions: "Add @var tags for $this and the view's variables" (it also replaces
+  `mixed` and the stock `View` class in existing tags) and "Add a typed $context variable"
+  (`/** @var \app\controllers\SiteController $context */ $context = $this->context;`),
+  so phpactor and Intelephense know these types too.
+
+To avoid duplicates with phpactor or Intelephense, nothing is offered for `$this->` or
+`$var->` members that an existing `@var` tag already gives them. Files that call
+`render()` are re-read from disk when they are saved.
+
+**View parameters.** In `render('view', ['...' => ...])` the keys complete with the
+variables the view reads but never sets, and with those it documents in `@var` tags (from
+every candidate view). When the call and the view are fully known, a parameter the view
+needs but the call does not pass gives `view-missing-param`, and one the view never uses
+gives `view-unused-param`; quick fixes add the missing key (with the caller's variable of
+that name, or `null`) or remove the unused one. Views using `extract()`, `$$name`,
+`include`, `get_defined_vars()` or `$_params_`, and calls passing a variable array, are not
+checked. Reads guarded by `isset()`, `empty()` or `??` count as optional.
+
 **Workspace symbols**: components, routes, tables, params, aliases and RBAC items.
 
 **IDE helper stubs**: the server writes `.yii2-lsp/_ide_helper.php` (with a `.gitignore`
@@ -126,6 +160,8 @@ Each diagnostic has a code. Set its severity (`error`, `warning`, `info`, `hint`
 | `missing-config-file` | warning, hint for `*-local.php` | a config `require`s a file that does not exist |
 | `asset-not-found` | warning | a css/js file of an asset bundle is missing |
 | `missing-translation` | hint | a message has no translation in some language |
+| `view-missing-param` | warning | a view reads a variable that a fully known `render()` call does not pass |
+| `view-unused-param` | hint | a `render()` call passes a parameter that the view never uses |
 | `unknown-param` | off | a params key that is not configured |
 | `unknown-rbac-item` | off | an RBAC name that no migration or `items.php` creates |
 
@@ -328,6 +364,13 @@ kalitlari, RBAC nomlari, asset fayllari.
   hisoblanmaydi: hamma mumkin bo'lgan variantlar yig'iladi va "ta'rifga o'tish" mavjud
   bo'lgan barcha view fayllarini qaytaradi, Zed esa ro'yxatdan tanlatadi. Faqat runtime'da
   ma'lum bo'ladigan qism o'z variantini tashlab yuboradi, qolganlari ko'rsatiladi.
+- View fayllarida `$this` konfiguratsiyadagi `view` komponenti klassi (bo'lmasa
+  `yii\web\View`), `$this->context` esa view'ni chaqirgan controller yoki widget
+  (ichma-ich view'lar orqali ham) deb aniqlanadi; `render()` orqali uzatilgan
+  o'zgaruvchilarning turlari ham chaqiruvchilardan olinadi. `render()` parametrlari
+  kalitlari view ishlatadigan o'zgaruvchilar bilan to'ldiriladi, yetishmagan
+  (`view-missing-param`) va ishlatilmagan (`view-unused-param`) parametrlar haqida
+  ogohlantiriladi.
 - `Post::find()->...->one()` (`Post|null`), `->all()` (`Post[]`), relation'lar, custom
   query klasslar va `Yii::createObject()` turlari hover'da ko'rinadi. phpactor/Intelephense
   ham bilishi uchun: Yii 2.0.53+ buni o'zi yozadi; eskiroq versiyalar uchun stub va

@@ -357,7 +357,8 @@ fn views_routes_params_and_aliases() {
     let found = codes(&diags);
     assert!(found.iter().any(|d| d.starts_with("view-not-found:")), "{found:?}");
     assert!(found.iter().any(|d| d.starts_with("unknown-route:") && d.contains("site/nowhere")), "{found:?}");
-    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().any(|d| d.starts_with("view-unused-param:") && d.contains("$email")), "{found:?}");
+    assert_eq!(found.len(), 3, "{found:?}");
 
     let missing = diags.iter().find(|d| d["code"] == "view-not-found").unwrap();
     let actions = c.request(
@@ -627,6 +628,30 @@ fn conditional_view_path_lists_every_candidate() {
     assert_eq!(d.len(), 2, "{d:?}");
     let diags = codes(&c.diagnostics(&ctl, 2));
     assert_eq!(diags.iter().filter(|d| d.starts_with("view-not-found:")).count(), 2, "{diags:?}");
+    c.shutdown();
+}
+
+#[test]
+fn view_this_context_and_parameters() {
+    let root = fixture("viewctx");
+    let mut c = Client::start();
+    c.initialize(&root);
+    let view = root.join("views/site/index.php");
+    let text = c.open(&view);
+    let l = complete_at(&mut c, &view, &text, "$this->context->menu", "$this->context->".len());
+    assert!(l.contains(&"menu".to_string()) && l.contains(&"enableCsrfValidation".to_string()), "{l:?}");
+    let md = hover_at(&mut c, &view, &text, "$this->title", 1);
+    assert!(md.contains("\\app\\components\\View"), "{md}");
+    let md = hover_at(&mut c, &view, &text, "$post->title", 1);
+    assert!(md.contains("\\app\\models\\Post"), "{md}");
+
+    let ctl = root.join("controllers/SiteController.php");
+    let text = c.open(&ctl);
+    let l = complete_at(&mut c, &ctl, &text, "['title' => 'Missing']", "['".len());
+    assert!(l.contains(&"post".to_string()) && l.contains(&"hint".to_string()), "{l:?}");
+    let diags = codes(&c.diagnostics(&ctl, 2));
+    assert!(diags.iter().any(|d| d.starts_with("view-missing-param:") && d.contains("$post")), "{diags:?}");
+    assert!(diags.iter().any(|d| d.starts_with("view-unused-param:") && d.contains("$extra")), "{diags:?}");
     c.shutdown();
 }
 

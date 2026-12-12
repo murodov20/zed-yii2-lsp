@@ -170,6 +170,8 @@ pub enum Change {
     Create { path: PathBuf, content: String },
     /// Insert text at a position of an existing file.
     Insert { path: PathBuf, at: Span, text: String },
+    /// Replace a range of an existing file (an empty text deletes it).
+    Replace { path: PathBuf, at: Span, text: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

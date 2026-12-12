@@ -1,0 +1,12 @@
+{
+    "name": "example/viewctx",
+    "type": "project",
+    "require": {
+        "yiisoft/yii2": "~2.0.49"
+    },
+    "autoload": {
+        "psr-4": {
+            "app\\": ""
+        }
+    }
+}

@@ -16,6 +16,7 @@ pub mod routes;
 pub mod stubs;
 pub mod symbols;
 pub mod types;
+pub mod view_context;
 pub mod views;
 
 pub use symbols::symbols;
@@ -27,6 +28,7 @@ use crate::text::{span_at, Span};
 /// What a string literal means in Yii terms.
 enum Meaning {
     View(views::ViewBase),
+    ViewParam,
     Param(params::ParamRef),
     Route(routes::RouteKind),
     T(i18n::TRef),
@@ -41,6 +43,9 @@ enum Meaning {
 fn meaning(ctx: &Ctx, sc: &StringContext) -> Option<Meaning> {
     if let Some(b) = views::detect(ctx, sc).or_else(|| views::detect_layout(ctx, sc)) {
         return Some(Meaning::View(b));
+    }
+    if view_context::detect_param(ctx, sc) {
+        return Some(Meaning::ViewParam);
     }
     if let Some(r) = params::detect(ctx, sc) {
         return Some(Meaning::Param(r));
@@ -76,6 +81,7 @@ pub fn complete(ctx: &Ctx, offset: usize) -> Vec<Item> {
     if let Some(sc) = syntax::string_context(ctx.tree, ctx.src, offset, &ctx.scope) {
         return match meaning(ctx, &sc) {
             Some(Meaning::View(b)) => views::complete(ctx, &sc, &b),
+            Some(Meaning::ViewParam) => view_context::complete_param(ctx, &sc),
             Some(Meaning::Param(r)) => params::complete(ctx, &sc, &r),
             Some(Meaning::Route(r)) => routes::complete(ctx, &sc, &r),
             Some(Meaning::T(r)) => i18n::complete(ctx, &sc, &r),
@@ -88,7 +94,12 @@ pub fn complete(ctx: &Ctx, offset: usize) -> Vec<Item> {
             None => vec![],
         };
     }
-    let members = models::complete_member(ctx, offset);
+    let mut members = models::complete_member(ctx, offset);
+    for item in view_context::complete_member(ctx, offset) {
+        if !members.iter().any(|m| m.label == item.label) {
+            members.push(item);
+        }
+    }
     if !members.is_empty() {
         return members;
     }
@@ -112,6 +123,7 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
         };
         let md = match m {
             Meaning::View(b) => views::hover(ctx, &sc, &b),
+            Meaning::ViewParam => view_context::hover_param(ctx, &sc),
             Meaning::Param(r) => params::hover(ctx, &sc, &r),
             Meaning::Route(r) => routes::hover(ctx, &sc, &r),
             Meaning::T(r) => i18n::hover(ctx, &sc, &r),
@@ -133,6 +145,9 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
     if let Some(h) = types::hover(ctx, offset) {
         return Some(h);
     }
+    if let Some(h) = view_context::hover(ctx, offset) {
+        return Some(h);
+    }
     crate::features::hover(ctx.src, ctx.tree, offset, &ctx.apps, Some(&ctx.root.path))
 }
 
@@ -140,6 +155,7 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
     if let Some(sc) = syntax::string_context(ctx.tree, ctx.src, offset, &ctx.scope) {
         return match meaning(ctx, &sc) {
             Some(Meaning::View(b)) => views::definition(ctx, &sc, &b),
+            Some(Meaning::ViewParam) => vec![],
             Some(Meaning::Param(r)) => params::definition(ctx, &sc, &r),
             Some(Meaning::Route(r)) => routes::definition(ctx, &sc, &r),
             Some(Meaning::T(r)) => i18n::definition(ctx, &sc, &r),
@@ -156,6 +172,10 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
         return views::expr_definition(ctx, &e);
     }
     let members = models::definition_member(ctx, offset);
+    if !members.is_empty() {
+        return members;
+    }
+    let members = view_context::definition(ctx, offset);
     if !members.is_empty() {
         return members;
     }
@@ -179,11 +199,13 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
     out.extend(assets::diagnostics(ctx));
     out.extend(classes::diagnostics(ctx));
     out.extend(models::diagnostics(ctx));
+    out.extend(view_context::diagnostics(ctx));
     out
 }
 
 pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
     let mut out = views::actions(ctx, start, end);
+    out.extend(view_context::actions(ctx, start, end));
     out.extend(stubs::actions(ctx, start, end));
     out.extend(types::actions(ctx, start, end));
     out.extend(moves::actions(ctx, start, end));

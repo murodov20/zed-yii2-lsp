@@ -289,6 +289,34 @@ pub enum RbacKind {
 pub struct FileFacts {
     /// `createRole('x')` / `createPermission('x')` calls and items.php keys.
     pub rbac: Vec<(String, RbacKind, Span)>,
+    /// Render calls (`render()`, `renderPartial()`, ...) in the file.
+    pub renders: RenderFacts,
+}
+
+impl FileFacts {
+    fn is_empty(&self) -> bool {
+        self.rbac.is_empty() && self.renders.stems.is_empty() && !self.renders.dynamic
+    }
+}
+
+/// What the view names of a file's render calls may end in, to find the
+/// files that may render a given view without parsing every file.
+#[derive(Clone, Debug, Default)]
+pub struct RenderFacts {
+    /// Last path segment (without `.php`) of every string inside the first
+    /// argument of a render call.
+    pub stems: Vec<String>,
+    /// Some render call builds its view name in a way the stems don't cover.
+    pub dynamic: bool,
+}
+
+/// Methods that render a view file.
+pub const RENDER_METHODS: &[&str] = &["render", "renderpartial", "renderajax", "renderfile"];
+
+/// The last path segment of a view name, without `.php`.
+pub fn view_stem(name: &str) -> &str {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    last.strip_suffix(".php").unwrap_or(last)
 }
 
 /// All classes we know of for one composer root.
@@ -339,7 +367,7 @@ impl ClassIndex {
         let facts = file_facts(path, src);
         {
             let mut f = self.facts.write().unwrap();
-            if facts.rbac.is_empty() {
+            if facts.is_empty() {
                 f.remove(path);
             } else {
                 f.insert(path.to_path_buf(), facts);
@@ -360,6 +388,20 @@ impl ClassIndex {
         if !keys.is_empty() {
             by_file.insert(path.to_path_buf(), keys);
         }
+    }
+
+    /// Project files with a render call whose view name may end in `stem`.
+    pub fn files_rendering(&self, stem: &str) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self
+            .facts
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, f)| f.renders.dynamic || f.renders.stems.iter().any(|s| s == stem))
+            .map(|(p, _)| p.clone())
+            .collect();
+        v.sort();
+        v
     }
 
     pub fn user_classes(&self) -> Vec<Arc<ClassInfo>> {
@@ -541,6 +583,11 @@ pub(crate) fn collect_php_files(dir: &Path, out: &mut Vec<PathBuf>, depth: usize
 /// Facts that are cheap to find with a text check first.
 fn file_facts(path: &Path, src: &str) -> FileFacts {
     let mut facts = FileFacts::default();
+    if src.contains("render") {
+        if let Some(tree) = php::parse(src) {
+            facts.renders = render_facts(tree.root_node(), src);
+        }
+    }
     let rbac_calls = src.contains("createRole") || src.contains("createPermission") || src.contains("createRule");
     let items_file = path.file_name().map(|n| n == "items.php").unwrap_or(false)
         && path.parent().and_then(|p| p.file_name()).map(|n| n == "rbac").unwrap_or(false);
@@ -586,6 +633,48 @@ fn file_facts(path: &Path, src: &str) -> FileFacts {
     }
     facts.rbac.sort_by_key(|r| (r.2.start.line, r.2.start.col8));
     facts
+}
+
+fn render_facts(root: Node, src: &str) -> RenderFacts {
+    let mut out = RenderFacts::default();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "member_call_expression" | "nullsafe_member_call_expression") {
+            let name = n.child_by_field_name("name").map(|x| php::text(x, src).to_ascii_lowercase());
+            if name.as_deref().map(|m| RENDER_METHODS.contains(&m)).unwrap_or(false) {
+                let first = n
+                    .child_by_field_name("arguments")
+                    .and_then(|a| php::named_children(a).into_iter().find(|x| x.kind() == "argument"));
+                if let Some(arg) = first {
+                    let mut found = false;
+                    let mut inner = vec![arg];
+                    while let Some(x) = inner.pop() {
+                        if matches!(x.kind(), "string" | "encapsed_string") {
+                            if let Some(v) = php::string_value(x, src) {
+                                let stem = view_stem(&v).to_string();
+                                if !stem.is_empty() && !out.stems.contains(&stem) {
+                                    out.stems.push(stem);
+                                }
+                                found = true;
+                            }
+                            continue;
+                        }
+                        let mut c = x.walk();
+                        inner.extend(x.named_children(&mut c));
+                    }
+                    // `render($view)`, `render('x' . $suffix)`: may be anything.
+                    let plain = php::named_children(arg).last().map(|v| v.kind() == "string").unwrap_or(false);
+                    if !found || !plain && php::text(arg, src).contains('$') {
+                        out.dynamic = true;
+                    }
+                }
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out.stems.sort();
+    out
 }
 
 /// Doc comment right before a declaration node.
