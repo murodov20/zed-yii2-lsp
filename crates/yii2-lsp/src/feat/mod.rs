@@ -9,6 +9,7 @@ pub mod config_keys;
 pub mod i18n;
 pub mod infer;
 pub mod models;
+pub mod moves;
 pub mod params;
 pub mod rbac;
 pub mod routes;
@@ -185,5 +186,6 @@ pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
     let mut out = views::actions(ctx, start, end);
     out.extend(stubs::actions(ctx, start, end));
     out.extend(types::actions(ctx, start, end));
+    out.extend(moves::actions(ctx, start, end));
     out
 }
