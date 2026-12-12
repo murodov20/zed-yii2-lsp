@@ -100,7 +100,7 @@ fn this_class(ctx: &Ctx, node: Node) -> Option<String> {
         return Some(t.class);
     }
     if crate::feat::views::is_view_file(ctx) {
-        return Some("yii\\web\\View".into());
+        return crate::feat::view_context::this_classes(ctx).into_iter().next();
     }
     None
 }
@@ -223,6 +223,16 @@ fn type_of_depth(ctx: &Ctx, node: Node, depth: usize) -> Option<Ty> {
             if syntax::is_yii_app(obj, src, &ctx.scope) {
                 return ctx.apps.iter().find_map(|a| a.components.get(name)?.class.clone()).map(Ty::one);
             }
+            if name == "context"
+                && php::text(obj, src) == "$this"
+                && syntax::enclosing_class(node).is_none()
+                && enclosing_callable(node)
+                    .map(|c| !matches!(c.kind(), "method_declaration" | "function_definition"))
+                    .unwrap_or(true)
+                && crate::feat::views::is_view_file(ctx)
+            {
+                return crate::feat::view_context::context_type(ctx);
+            }
             let recv = type_of_depth(ctx, obj, depth + 1)?;
             if recv.many || recv.query {
                 return None;
@@ -264,6 +274,11 @@ pub fn member_type(ctx: &Ctx, class: &str, name: &str) -> Option<Ty> {
         return Some(Ty { class: rel.class.clone()?, many: rel.many, query: false });
     }
     ty_from_type(m.ret.as_deref()?, Some(class))
+}
+
+/// Type of the variable `$name` where it is used at `at`.
+pub fn variable_type_at(ctx: &Ctx, at: Node, name: &str) -> Option<Ty> {
+    variable_type(ctx, at, name, 0)
 }
 
 /// Type of `$name` where it is used at `at`.
@@ -346,7 +361,7 @@ fn variable_type(ctx: &Ctx, at: Node, name: &str, depth: usize) -> Option<Ty> {
     }
     // A view file: variables passed by the controller.
     if callable.is_none() && crate::feat::views::is_view_file(ctx) {
-        return crate::feat::views::view_var_type(ctx, name);
+        return crate::feat::view_context::var_type(ctx, name);
     }
     None
 }

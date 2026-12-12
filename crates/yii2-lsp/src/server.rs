@@ -778,7 +778,7 @@ impl State {
                         edits: vec![OneOf::Left(TextEdit { range: zero_range(), new_text: content.clone() })],
                     }));
                 }
-                Change::Insert { path, at, text } => {
+                Change::Insert { path, at, text } | Change::Replace { path, at, text } => {
                     let u = uri::from_path(path)?;
                     ops.push(DocumentChangeOperation::Edit(TextDocumentEdit {
                         text_document: OptionalVersionedTextDocumentIdentifier { uri: u, version: None },

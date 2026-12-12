@@ -13,15 +13,13 @@
 use crate::engine::{Action, ActionKind, Change, Ctx, Diag, Item, Link, Target};
 use crate::feat::aliases;
 use crate::feat::cands::{self, Strings};
-use crate::feat::infer::{self, Ty};
+use crate::feat::infer;
 use crate::index::ClassInfo;
 use crate::php::{self, NameScope};
 use crate::schema::camel2id;
 use crate::settings::Severity;
 use crate::syntax::{self, Call, CallKind, Place, StringContext, StringLit};
 use crate::text::{span_at, Span};
-use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -913,6 +911,50 @@ pub fn links(ctx: &Ctx) -> Vec<Link> {
     out
 }
 
+/// A render call and every view file it may render.
+pub struct RenderTarget<'t> {
+    pub call: Node<'t>,
+    pub paths: Vec<PathBuf>,
+    /// We are sure about the view directories.
+    pub confident: bool,
+    /// Every view name the call may get is known.
+    pub complete: bool,
+}
+
+/// Every `render()`, `renderPartial()`, `renderAjax()` and `renderFile()`
+/// call of the file with the view files it may render (all candidates).
+pub fn render_targets<'t>(ctx: &Ctx<'t>) -> Vec<RenderTarget<'t>> {
+    let mut out: Vec<RenderTarget<'t>> = vec![];
+    let mut add = |call: Node<'t>, paths: Vec<PathBuf>, confident: bool, complete: bool| {
+        let method = call.child_by_field_name("name").map(|n| php::text(n, ctx.src).to_ascii_lowercase());
+        if !method.map(|m| crate::index::RENDER_METHODS.contains(&m.as_str())).unwrap_or(false) {
+            return;
+        }
+        match out.iter_mut().find(|t| t.call.id() == call.id()) {
+            Some(t) => {
+                for p in paths {
+                    if !t.paths.contains(&p) {
+                        t.paths.push(p);
+                    }
+                }
+                t.confident &= confident;
+                t.complete &= complete;
+            }
+            None => out.push(RenderTarget { call, paths, confident, complete }),
+        }
+    };
+    for (lit, base, call, _) in view_strings(ctx) {
+        let (Some(call), Some(name)) = (call, lit.value.as_deref()) else { continue };
+        add(call, resolve_all(ctx, &base, name), base.confident, true);
+    }
+    for e in view_exprs(ctx) {
+        let paths = resolve_names(ctx, &e.base, &e.names.values);
+        add(e.call, paths, e.base.confident, !e.names.incomplete && !e.names.is_empty());
+    }
+    out.sort_by_key(|t| t.call.start_byte());
+    out
+}
+
 pub const DIAG_VIEW_NOT_FOUND: &str = "view-not-found";
 
 /// Missing-view message for the candidates of one place, or `None` when one
@@ -972,7 +1014,7 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
 
 /// `/** @var Type $name */` lines for the variables passed in `params`.
 fn var_lines(ctx: &Ctx, params: Option<Node>) -> String {
-    let mut lines = String::from("/** @var yii\\web\\View $this */\n");
+    let mut lines = format!("/** @var {} $this */\n", crate::feat::view_context::this_type_text(ctx));
     let Some(arr) = params.filter(|p| p.kind() == "array_creation_expression") else { return lines };
     for el in php::named_children(arr) {
         let kids = php::named_children(el);
@@ -984,7 +1026,7 @@ fn var_lines(ctx: &Ctx, params: Option<Node>) -> String {
             continue;
         }
         let ty = infer::type_of(ctx, kids[1])
-            .map(|t| format!("{}{}", t.class, if t.many { "[]" } else { "" }))
+            .map(|t| crate::feat::view_context::ty_text(&t))
             .unwrap_or_else(|| "mixed".into());
         lines.push_str(&format!("/** @var {ty} ${key} */\n"));
     }
@@ -1034,169 +1076,7 @@ pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
         }
         create_actions(ctx, &resolve_names(ctx, &e.base, &e.names.values), Some(e.call), &mut out);
     }
-    if is_view_file(ctx) {
-        if let Some(a) = add_var_tags_action(ctx) {
-            out.push(a);
-        }
-    }
     out
-}
-
-// ---------------------------------------------------------------------------
-// Variables passed to the current view
-
-thread_local! {
-    static DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// A render call in some file and the view file it renders.
-struct Caller {
-    path: PathBuf,
-    src: String,
-}
-
-/// Files that may render the current view: the controller of its folder,
-/// sibling views (partials) and widgets next to a `widgets/views` folder.
-fn caller_files(view: &Path) -> Vec<PathBuf> {
-    let mut out = vec![];
-    let Some(views_root) = view_root_of(view) else { return out };
-    let Some(dir) = view.parent() else { return out };
-    if let Ok(rel) = dir.strip_prefix(&views_root) {
-        let parts: Vec<String> = rel.iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        if let (Some(base), Some((id, sub))) = (views_root.parent(), parts.split_last()) {
-            let class = id.split('-').map(|w| {
-                let mut c = w.chars();
-                c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
-            });
-            let class: String = class.collect::<Vec<_>>().join("");
-            let mut p = base.join("controllers");
-            for s in sub {
-                p = p.join(s);
-            }
-            out.push(p.join(format!("{class}Controller.php")));
-        }
-        if let Some(base) = views_root.parent() {
-            if base.file_name().map(|n| n == "widgets").unwrap_or(false) {
-                if let Ok(rd) = std::fs::read_dir(base) {
-                    out.extend(
-                        rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "php").unwrap_or(false)),
-                    );
-                }
-            }
-        }
-    }
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        out.extend(
-            rd.flatten().map(|e| e.path()).filter(|p| p != view && p.extension().map(|x| x == "php").unwrap_or(false)),
-        );
-    }
-    out.retain(|p| p.is_file());
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Runs `f` for every render call (in the callers) that renders `view`.
-fn for_each_render_of(ctx: &Ctx, view: &Path, mut f: impl FnMut(&Ctx, Option<Node>)) {
-    let depth = DEPTH.with(|d| d.get());
-    if depth >= 3 {
-        return;
-    }
-    DEPTH.with(|d| d.set(depth + 1));
-    let stem = view.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    for file in caller_files(view) {
-        let Ok(src) = std::fs::read_to_string(&file) else { continue };
-        if !src.contains(&stem) {
-            continue;
-        }
-        let caller = Caller { path: file, src };
-        let Some(tree) = php::parse(&caller.src) else { continue };
-        let other = Ctx {
-            ws: ctx.ws,
-            root: ctx.root,
-            apps: ctx.apps.clone(),
-            index: ctx.index,
-            path: caller.path.clone(),
-            src: &caller.src,
-            tree: &tree,
-            scope: NameScope::from_tree(tree.root_node(), &caller.src),
-            settings: ctx.settings,
-        };
-        for node in syntax::strings_in(tree.root_node()) {
-            let Some(lit) = syntax::lit_of(node, &caller.src) else { continue };
-            if lit.value.as_deref().map(|v| !v.contains(&stem)).unwrap_or(true) {
-                continue;
-            }
-            let sc = syntax::context_of(lit, &caller.src, &other.scope);
-            let Some((base, call)) = detect_with_call(&other, &sc) else { continue };
-            let Some(name) = sc.lit.value.as_deref() else { continue };
-            if !resolve_all(&other, &base, name).iter().any(|p| p == view) {
-                continue;
-            }
-            f(&other, call.and_then(params_of_call));
-        }
-    }
-    DEPTH.with(|d| d.set(depth));
-}
-
-/// Variable names (and types, when known) the callers pass to this view.
-pub fn view_vars(ctx: &Ctx) -> BTreeMap<String, Option<Ty>> {
-    let mut out: BTreeMap<String, Option<Ty>> = BTreeMap::new();
-    let path = ctx.path.clone();
-    for_each_render_of(ctx, &path, |other, params| {
-        let Some(arr) = params.filter(|p| p.kind() == "array_creation_expression") else { return };
-        for el in php::named_children(arr) {
-            let kids = php::named_children(el);
-            if kids.len() < 2 {
-                continue;
-            }
-            let Some(key) = php::string_value(kids[0], other.src) else { continue };
-            let ty = infer::type_of(other, kids[1]);
-            let slot = out.entry(key).or_insert(None);
-            if slot.is_none() {
-                *slot = ty;
-            }
-        }
-    });
-    out
-}
-
-/// Type of a view variable, from what the callers pass.
-pub fn view_var_type(ctx: &Ctx, name: &str) -> Option<Ty> {
-    view_vars(ctx).remove(name).flatten()
-}
-
-fn add_var_tags_action(ctx: &Ctx) -> Option<Action> {
-    let vars = view_vars(ctx);
-    let existing = ctx.src.to_string();
-    let mut lines = String::new();
-    if !existing.contains("$this */") && !existing.contains("@var yii\\web\\View $this") {
-        lines.push_str("/** @var yii\\web\\View $this */\n");
-    }
-    for (name, ty) in &vars {
-        if name == "this" || existing.contains(&format!("${name} */")) || existing.contains(&format!("${name}\n")) {
-            continue;
-        }
-        let t = ty
-            .as_ref()
-            .map(|t| format!("\\{}{}", t.class, if t.many { "[]" } else { "" }))
-            .unwrap_or_else(|| "mixed".into());
-        lines.push_str(&format!("/** @var {t} ${name} */\n"));
-    }
-    if lines.is_empty() || vars.is_empty() {
-        return None;
-    }
-    // Insert after the opening `<?php` line.
-    let open = ctx.src.find("<?php")?;
-    let line_end = ctx.src[open..].find('\n').map(|i| open + i + 1).unwrap_or(ctx.src.len());
-    let at: Span = span_at(ctx.src, line_end, line_end);
-    Some(Action {
-        title: "Add @var tags for the view's variables".into(),
-        kind: ActionKind::Refactor,
-        changes: vec![Change::Insert { path: ctx.path.clone(), at, text: format!("\n{lines}") }],
-        command: None,
-        fixes: None,
-    })
 }
 
 /// Is `sc` a layout name: `$this->layout = 'x'` or `public $layout = 'x'` in a controller?
