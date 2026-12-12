@@ -719,7 +719,7 @@ impl Evaluator {
             target = ctx.path.parent().unwrap_or(Path::new("")).join(target);
         }
         let target = normalize(&target);
-        let s = target.to_string_lossy();
+        let s = target.to_string_lossy().replace('\\', "/");
         if s.ends_with("yiisoft/yii2/Yii.php") || s.ends_with("/Yii.php") {
             self.out.yii_php = Some(target.clone());
             self.out.dependencies.insert(target);
