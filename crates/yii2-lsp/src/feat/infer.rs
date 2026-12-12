@@ -16,13 +16,57 @@ pub struct Ty {
     pub many: bool,
     /// An `ActiveQuery` for `class` (e.g. `Post::find()`).
     pub query: bool,
+    /// The query class when it is not `yii\db\ActiveQuery` itself (a model
+    /// whose `find()` returns its own `PostQuery`).
+    pub query_class: Option<String>,
+    /// May be `null` (`one()`, `findOne()`).
+    pub nullable: bool,
 }
 
 impl Ty {
     pub fn one(class: impl Into<String>) -> Ty {
-        Ty { class: class.into().trim_start_matches('\\').to_string(), many: false, query: false }
+        Ty {
+            class: class.into().trim_start_matches('\\').to_string(),
+            many: false,
+            query: false,
+            query_class: None,
+            nullable: false,
+        }
+    }
+
+    pub fn many(class: impl Into<String>) -> Ty {
+        Ty { many: true, ..Ty::one(class) }
+    }
+
+    pub fn or_null(self) -> Ty {
+        Ty { nullable: true, ..self }
+    }
+
+    /// An active query for records of `class`.
+    pub fn query(class: impl Into<String>, query_class: Option<String>) -> Ty {
+        Ty { query: true, query_class, ..Ty::one(class) }
+    }
+
+    /// The type written the PHPDoc way: `\app\models\Post|null`,
+    /// `\app\models\Post[]`, `\yii\db\ActiveQuery<\app\models\Post>`.
+    pub fn display(&self) -> String {
+        if self.query {
+            let q = self.query_class.as_deref().unwrap_or("yii\\db\\ActiveQuery");
+            return format!("\\{q}<\\{}>", self.class);
+        }
+        let mut s = format!("\\{}", self.class);
+        if self.many {
+            s.push_str("[]");
+        }
+        if self.nullable {
+            s.push_str("|null");
+        }
+        s
     }
 }
+
+/// `ActiveQuery` classes whose methods keep the query type.
+const BASE_QUERIES: &[&str] = &["yii\\db\\ActiveQuery", "yii\\db\\Query", "yii\\db\\ActiveQueryInterface"];
 
 const QUERY_CHAIN: &[&str] = &[
     "where",
@@ -43,7 +87,6 @@ const QUERY_CHAIN: &[&str] = &[
     "select",
     "addselect",
     "indexby",
-    "asarray",
     "distinct",
     "alias",
     "andonCondition",
@@ -57,25 +100,133 @@ const QUERY_CHAIN: &[&str] = &[
 
 /// Picks the first class from a type string like `Post|null` or `Post[]`.
 fn ty_from_type(t: &str, self_class: Option<&str>) -> Option<Ty> {
-    for part in t.split('|') {
+    let nullable = t.split('|').any(|p| p.trim().eq_ignore_ascii_case("null")) || t.trim_start().starts_with('?');
+    for part in split_top(t) {
         let p = part.trim().trim_start_matches('?');
         let (base, many) = match p.strip_suffix("[]") {
             Some(b) => (b, true),
             None => (p, false),
         };
+        // `ActiveQuery<static>`: the class without its type arguments.
+        let base = base.split('<').next().unwrap_or(base).trim();
         let lower = base.to_ascii_lowercase();
         if matches!(lower.as_str(), "static" | "self" | "$this") {
             if let Some(c) = self_class {
-                return Some(Ty { class: c.to_string(), many, query: false });
+                return Some(Ty { many, nullable, ..Ty::one(c) });
             }
             continue;
         }
-        if doc::is_builtin(base) || base.is_empty() {
+        if doc::is_builtin(base)
+            || base.is_empty()
+            || !base.chars().all(|c| c.is_alphanumeric() || c == '\\' || c == '_')
+        {
             continue;
         }
-        return Some(Ty { class: base.trim_start_matches('\\').to_string(), many, query: false });
+        return Some(Ty { many, nullable, ..Ty::one(base) });
     }
     None
+}
+
+/// Splits a union type at the top level (not inside `<...>`).
+fn split_top(t: &str) -> Vec<&str> {
+    let mut out = vec![];
+    let (mut depth, mut start) = (0i32, 0);
+    for (i, c) in t.char_indices() {
+        match c {
+            '<' | '(' | '{' => depth += 1,
+            '>' | ')' | '}' => depth -= 1,
+            '|' if depth == 0 => {
+                out.push(&t[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&t[start..]);
+    out
+}
+
+/// The query class a model's `find()` returns, when the model (or one of its
+/// project parents) overrides `find()` with its own `ActiveQuery` subclass.
+pub fn query_class_of(ctx: &Ctx, model: &str) -> Option<String> {
+    let (owner, m) = ctx.index.find_method(model, "find")?;
+    if owner.vendor && owner.name.starts_with("yii\\") {
+        return None;
+    }
+    let t = ty_from_type(m.ret.as_deref()?, Some(model))?;
+    if t.many || BASE_QUERIES.iter().any(|b| t.class.eq_ignore_ascii_case(b)) {
+        return None;
+    }
+    if ctx.index.is_a(&t.class, "yii\\db\\ActiveQuery") || ctx.index.is_a(&t.class, "yii\\db\\ActiveQueryInterface") {
+        return Some(t.class);
+    }
+    None
+}
+
+/// The class named by the first argument of `Yii::createObject()` or
+/// `Yii::$container->get()`: `'app\Foo'`, `Foo::class` or
+/// `['class' => Foo::class, ...]`.
+fn created_class(ctx: &Ctx, call: Node) -> Option<String> {
+    let args = call.child_by_field_name("arguments")?;
+    let first = php::named_children(args).into_iter().find(|a| a.kind() == "argument")?;
+    let value = syntax::arg_value(first)?;
+    class_expr(ctx, value)
+}
+
+fn class_expr(ctx: &Ctx, value: Node) -> Option<String> {
+    let src = ctx.src;
+    match value.kind() {
+        "string" | "encapsed_string" => {
+            let lit = syntax::lit_of(value, src)?;
+            let v = lit.value.as_deref()?.replace("\\\\", "\\");
+            let v = v.trim_start_matches('\\');
+            if v.is_empty() || !v.chars().all(|c| c.is_alphanumeric() || c == '\\' || c == '_') {
+                return None;
+            }
+            Some(v.to_string())
+        }
+        "class_constant_access_expression" => {
+            let parts = php::named_children(value);
+            if parts.len() != 2 || !php::text(parts[1], src).eq_ignore_ascii_case("class") {
+                return None;
+            }
+            let w = php::text(parts[0], src);
+            match w.to_ascii_lowercase().as_str() {
+                "self" | "static" => this_class(ctx, value),
+                "parent" => None,
+                _ if w.starts_with('$') => None,
+                _ => Some(ctx.scope.resolve_class(w)),
+            }
+        }
+        "array_creation_expression" => {
+            for el in php::named_children(value) {
+                if el.kind() != "array_element_initializer" {
+                    continue;
+                }
+                let kids = php::named_children(el);
+                if kids.len() != 2 {
+                    continue;
+                }
+                let key = syntax::lit_of(kids[0], src).and_then(|l| l.value.clone());
+                if matches!(key.as_deref(), Some("class") | Some("__class")) {
+                    return class_expr(ctx, kids[1]);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// True for `Yii::$container` (or `\Yii::$container`).
+fn is_yii_container(node: Node, ctx: &Ctx) -> bool {
+    if node.kind() != "scoped_property_access_expression" {
+        return false;
+    }
+    let (Some(sc), Some(name)) = (node.child_by_field_name("scope"), node.child_by_field_name("name")) else {
+        return false;
+    };
+    php::text(name, ctx.src) == "$container" && ctx.scope.resolve_class(php::text(sc, ctx.src)) == "Yii"
 }
 
 /// The function-like node (method, function, closure) around `node`.
@@ -179,10 +330,17 @@ fn type_of_depth(ctx: &Ctx, node: Node, depth: usize) -> Option<Ty> {
                 _ => ctx.scope.resolve_class(scope_text),
             };
             let name = php::text(node.child_by_field_name("name")?, src).to_ascii_lowercase();
+            if class == "Yii" && name == "createobject" {
+                return created_class(ctx, node).map(Ty::one);
+            }
             match name.as_str() {
-                "findone" | "instance" => Some(Ty::one(class)),
-                "findall" => Some(Ty { class, many: true, query: false }),
-                "find" | "findbysql" => Some(Ty { class, many: false, query: true }),
+                "findone" => Some(Ty::one(class).or_null()),
+                "instance" => Some(Ty::one(class)),
+                "findall" => Some(Ty::many(class)),
+                "find" | "findbysql" => {
+                    let q = query_class_of(ctx, &class);
+                    Some(Ty::query(class, q))
+                }
                 _ => {
                     let (_, m) = ctx.index.find_method(&class, &name)?;
                     ty_from_type(m.ret.as_deref()?, Some(&class))
@@ -190,29 +348,28 @@ fn type_of_depth(ctx: &Ctx, node: Node, depth: usize) -> Option<Ty> {
             }
         }
         "member_call_expression" | "nullsafe_member_call_expression" => {
-            let recv = type_of_depth(ctx, node.child_by_field_name("object")?, depth + 1)?;
+            let obj = node.child_by_field_name("object")?;
             let name = php::text(node.child_by_field_name("name")?, src);
             let lower = name.to_ascii_lowercase();
+            if lower == "get" && is_yii_container(obj, ctx) {
+                return created_class(ctx, node).map(Ty::one);
+            }
+            let recv = type_of_depth(ctx, obj, depth + 1)?;
             if recv.query {
-                return match lower.as_str() {
-                    "one" => Some(Ty::one(recv.class)),
-                    "all" => Some(Ty { class: recv.class, many: true, query: false }),
-                    l if QUERY_CHAIN.iter().any(|q| q.eq_ignore_ascii_case(l)) => Some(recv),
-                    _ => None,
-                };
+                return query_method(ctx, recv, &lower);
             }
             if recv.many {
                 return None;
             }
             let (_, m) = ctx.index.find_method(&recv.class, name)?;
             if let Some(rel) = &m.relation {
-                return Some(Ty { class: rel.class.clone()?, many: false, query: true });
+                let related = rel.class.clone()?;
+                let q = query_class_of(ctx, &related);
+                return Some(Ty::query(related, q));
             }
             let ret = m.ret.as_deref()?;
             let t = ty_from_type(ret, Some(&recv.class))?;
-            if t.class.eq_ignore_ascii_case("yii\\db\\ActiveQuery")
-                || t.class.eq_ignore_ascii_case("yii\\db\\ActiveQueryInterface")
-            {
+            if BASE_QUERIES.iter().any(|b| t.class.eq_ignore_ascii_case(b)) {
                 return None;
             }
             Some(t)
@@ -256,6 +413,33 @@ fn type_of_depth(ctx: &Ctx, node: Node, depth: usize) -> Option<Ty> {
     }
 }
 
+/// What `$query->name()` gives for an active query of `recv.class`.
+fn query_method(ctx: &Ctx, recv: Ty, lower: &str) -> Option<Ty> {
+    let qc = recv.query_class.clone().unwrap_or_else(|| "yii\\db\\ActiveQuery".into());
+    // A method the custom query class declares itself wins (a scope like
+    // `active()`, or an `one()` override with its own return type).
+    if let Some((owner, m)) = ctx.index.find_method(&qc, lower) {
+        if !(owner.vendor && owner.name.starts_with("yii\\")) {
+            let t = m.ret.as_deref().and_then(|r| ty_from_type(r, Some(&qc)));
+            return match t {
+                Some(t) if t.class.eq_ignore_ascii_case(&qc) && !t.many => Some(recv),
+                Some(t) if (lower == "one" || lower == "all") && ctx.index.is_a(&t.class, &recv.class) => Some(t),
+                _ if lower == "one" => Some(Ty::one(recv.class).or_null()),
+                _ if lower == "all" => Some(Ty::many(recv.class)),
+                _ => None,
+            };
+        }
+    }
+    match lower {
+        "one" => Some(Ty::one(recv.class).or_null()),
+        "all" => Some(Ty::many(recv.class)),
+        // `asArray()` makes `one()`/`all()` return arrays.
+        "asarray" => None,
+        l if QUERY_CHAIN.iter().any(|q| q.eq_ignore_ascii_case(l)) => Some(recv),
+        _ => None,
+    }
+}
+
 /// Type of `$obj->name` for an object of `class`.
 pub fn member_type(ctx: &Ctx, class: &str, name: &str) -> Option<Ty> {
     if let Some((_, p)) = ctx.index.find_prop(class, name) {
@@ -271,7 +455,8 @@ pub fn member_type(ctx: &Ctx, class: &str, name: &str) -> Option<Ty> {
     let getter = format!("get{name}");
     let (_, m) = ctx.index.find_method(class, &getter)?;
     if let Some(rel) = &m.relation {
-        return Some(Ty { class: rel.class.clone()?, many: rel.many, query: false });
+        let related = rel.class.clone()?;
+        return Some(if rel.many { Ty::many(related) } else { Ty::one(related).or_null() });
     }
     ty_from_type(m.ret.as_deref()?, Some(class))
 }
@@ -381,7 +566,10 @@ mod tests {
 
     #[test]
     fn type_strings() {
-        assert_eq!(ty_from_type("null|\\app\\models\\Post", None), Some(Ty::one("app\\models\\Post")));
+        assert_eq!(ty_from_type("null|\\app\\models\\Post", None), Some(Ty::one("app\\models\\Post").or_null()));
+        assert_eq!(ty_from_type("ActiveQuery<static>", None), Some(Ty::one("ActiveQuery")));
+        assert_eq!(ty_from_type("array<int, Foo>|Bar", None), Some(Ty::one("Bar")));
+        assert_eq!(ty_from_type("T|null", None), Some(Ty::one("T").or_null()));
         assert!(ty_from_type("Post[]", None).unwrap().many);
         assert_eq!(ty_from_type("static", Some("A")), Some(Ty::one("A")));
         assert_eq!(ty_from_type("string|int", None), None);

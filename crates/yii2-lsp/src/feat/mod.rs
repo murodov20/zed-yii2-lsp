@@ -9,11 +9,13 @@ pub mod config_keys;
 pub mod i18n;
 pub mod infer;
 pub mod models;
+pub mod moves;
 pub mod params;
 pub mod rbac;
 pub mod routes;
 pub mod stubs;
 pub mod symbols;
+pub mod types;
 pub mod view_context;
 pub mod views;
 
@@ -140,6 +142,9 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
     if let Some(h) = models::hover_member(ctx, offset) {
         return Some(h);
     }
+    if let Some(h) = types::hover(ctx, offset) {
+        return Some(h);
+    }
     if let Some(h) = view_context::hover(ctx, offset) {
         return Some(h);
     }
@@ -202,5 +207,7 @@ pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
     let mut out = views::actions(ctx, start, end);
     out.extend(view_context::actions(ctx, start, end));
     out.extend(stubs::actions(ctx, start, end));
+    out.extend(types::actions(ctx, start, end));
+    out.extend(moves::actions(ctx, start, end));
     out
 }

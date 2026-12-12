@@ -35,12 +35,14 @@ pub const DIAG_UNUSED_PARAM: &str = "view-unused-param";
 // ---------------------------------------------------------------------------
 // Types as text
 
-/// `\app\models\Post`, `\app\models\Post[]`, `\yii\db\ActiveQuery`.
+/// `\app\models\Post`, `\app\models\Post[]`, `\app\models\Post|null`, and the
+/// query class (`\yii\db\ActiveQuery`) for a query, without generics so
+/// every PHP server reads the tag.
 pub fn ty_text(t: &Ty) -> String {
     if t.query {
-        return "\\yii\\db\\ActiveQuery".into();
+        return format!("\\{}", t.query_class.as_deref().unwrap_or("yii\\db\\ActiveQuery").trim_start_matches('\\'));
     }
-    format!("\\{}{}", t.class.trim_start_matches('\\'), if t.many { "[]" } else { "" })
+    t.display()
 }
 
 fn union_text(classes: &[String]) -> String {
@@ -1745,7 +1747,9 @@ mod tests {
     #[test]
     fn type_text() {
         assert_eq!(ty_text(&Ty::one("app\\Post")), "\\app\\Post");
-        assert_eq!(ty_text(&Ty { class: "app\\Post".into(), many: true, query: false }), "\\app\\Post[]");
-        assert_eq!(ty_text(&Ty { class: "app\\Post".into(), many: false, query: true }), "\\yii\\db\\ActiveQuery");
+        assert_eq!(ty_text(&Ty::many("app\\Post")), "\\app\\Post[]");
+        assert_eq!(ty_text(&Ty::one("app\\Post").or_null()), "\\app\\Post|null");
+        assert_eq!(ty_text(&Ty::query("app\\Post", None)), "\\yii\\db\\ActiveQuery");
+        assert_eq!(ty_text(&Ty::query("app\\Post", Some("app\\PostQuery".into()))), "\\app\\PostQuery");
     }
 }

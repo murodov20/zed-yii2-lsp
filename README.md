@@ -64,6 +64,44 @@ files that exist, so Zed shows a list to pick from.
   is known, and the quick fix offers one "Create view" per candidate folder (in the
   order the code returns them). At most 32 candidates are kept for one place.
 
+**Model and object types.** Hover on these calls shows the type that only a Yii-aware
+server can work out:
+
+- `Post::find()` (and the custom query class a model's `find()` returns, with its own
+  scopes like `->published()`), `->where()`, `->with()`, ... keep the active query;
+  `->one()` is `Post|null`, `->all()` is `Post[]`, `Post::findOne()` / `findAll()` the
+  same. Relation getters (`$post->getComments()`) give a query for the related model.
+  `->asArray()` drops the model type.
+- `Yii::createObject(Foo::class)`, `Yii::createObject('app\Foo')`,
+  `Yii::createObject(['class' => Foo::class, ...])` and `Yii::$container->get(Foo::class)`
+  are a `Foo`.
+
+Member completion after `->` stays with phpactor/Intelephense (view files aside, see below). To let them know these
+types too:
+
+- Yii 2.0.53 and newer already describe `find()`, `one()`, `all()` and `createObject()`
+  with generics in their own PHPDoc (relations since 2.0.54), which phpactor and
+  Intelephense read.
+- For older Yii releases, the stub file types `Yii::createObject()` with `@template`, and
+  `.yii2-lsp/.phpstorm.meta.php` does the same for Intelephense (and PhpStorm).
+- A code action on `$post = Post::find()->...->one();` adds `/** @var \app\models\Post|null $post */`,
+  and one on the header of a custom query class adds `@method Post|null one($db = null)` and
+  `@method Post[] all($db = null)` (as Gii does), when exactly one model's `find()`
+  returns that class. Both work with every PHP server and every Yii release.
+
+**Moving view files.** When you rename or move a view file or folder in Zed's project
+panel, Zed asks the server first (`workspace/willRenameFiles`) and the view names that
+point to it are rewritten: `render()`, `renderPartial()`, `renderAjax()`, layouts and
+`mailer->compose()`, in controllers, widgets and other views (open files are edited in
+their buffers). The name keeps its style (`'index'`, `'/site/x'`, `'//shared/x'`,
+`'@app/views/x'`); a relative name that can't reach the new folder becomes `'//...'`. A
+view's own relative names are fixed when it moves away from its partials. Only plain
+names that point to exactly one file are changed: names built from variables or
+conditions, and themed or conditional view folders, are left as they are. Files moved
+outside Zed (in a terminal or by git) are not seen; then the `view-not-found` quick fix
+"use moved view" points the name to the file when exactly one view in the project has
+that file name.
+
 **Inside view files.** The server reads which code renders each view (controllers,
 widgets, other views, any `ViewContextInterface` that calls `render()`, `renderPartial()`,
 `renderAjax()` or `renderFile()`), and from that it knows:
@@ -169,8 +207,9 @@ static result is kept.
 - It never announces rename, document symbols/outline, document highlight or formatting
   (Zed sends those to the first PHP server only, and they belong to phpactor/Intelephense).
 - It answers only at the Yii-specific places listed above.
-- The only files it writes are in `.yii2-lsp/` (stubs and, with `php.enabled`, the
-  capture helper). Intelephense may report the stub's `class Yii` as a duplicate of
+- The only files it writes are in `.yii2-lsp/` (stubs, `.phpstorm.meta.php` and, with
+  `php.enabled`, the capture helper); other files change only through code actions you
+  pick and view renames you make. Intelephense may report the stub's `class Yii` as a duplicate of
   `vendor/yiisoft/yii2/Yii.php`; that warning is harmless. If it bothers you, exclude
   `**/vendor/yiisoft/yii2/Yii.php` in Intelephense or set `"stubs": {"write": false}`.
 
@@ -275,7 +314,7 @@ prints the detected roots, Yii versions, applications, components, aliases and, 
 
 ## Not done yet
 
-- Code lens, find references, inlay hints, rename of routes/views via a command, Zed
+- Code lens, find references, inlay hints, renaming routes, Zed
   tasks for `yii` console commands, Gii integration, reading the schema from a live
   database, and event name completion.
 - Layer 2 (PHP) reads applications that have an entry script; template-only
@@ -332,6 +371,15 @@ kalitlari, RBAC nomlari, asset fayllari.
   kalitlari view ishlatadigan o'zgaruvchilar bilan to'ldiriladi, yetishmagan
   (`view-missing-param`) va ishlatilmagan (`view-unused-param`) parametrlar haqida
   ogohlantiriladi.
+- `Post::find()->...->one()` (`Post|null`), `->all()` (`Post[]`), relation'lar, custom
+  query klasslar va `Yii::createObject()` turlari hover'da ko'rinadi. phpactor/Intelephense
+  ham bilishi uchun: Yii 2.0.53+ buni o'zi yozadi; eskiroq versiyalar uchun stub va
+  `.phpstorm.meta.php` bor, `@var` va `@method` qo'shadigan code action'lar esa har qanday
+  versiyada ishlaydi.
+- View fayli yoki papkasini Zed'ning project panel'ida ko'chirsangiz yoki nomini
+  o'zgartirsangiz, unga ishora qiluvchi `render()`, layout va `compose()` nomlari
+  yangilanadi (faqat aniq bitta faylga ishora qiluvchi oddiy nomlar). Zed'dan tashqarida
+  ko'chirilgan fayllar uchun `view-not-found` quick fix bor.
 - Faqat `.yii2-lsp/` papkasiga yozadi (`Yii::$app` turlari uchun stub fayl).
 - Har bir diagnostikani `diagnostics` sozlamasida o'chirish yoki darajasini o'zgartirish
   mumkin.

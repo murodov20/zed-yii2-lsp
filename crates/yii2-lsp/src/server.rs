@@ -10,12 +10,12 @@ use crate::version;
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
-    Notification as _, PublishDiagnostics, ShowMessage,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidRenameFiles,
+    DidSaveTextDocument, Notification as _, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
     CodeActionRequest, Completion, DocumentLinkRequest, ExecuteCommand, GotoDefinition, HoverRequest, Request as _,
-    WorkspaceSymbolRequest,
+    WillRenameFiles, WorkspaceSymbolRequest,
 };
 use lsp_types::*;
 use std::collections::{HashMap, HashSet};
@@ -217,6 +217,35 @@ fn capabilities(features: bool, enc: Encoding) -> ServerCapabilities {
         caps.code_action_provider = Some(CodeActionProviderCapability::Options(code_action_options()));
         caps.execute_command_provider = Some(command_options());
         caps.workspace_symbol_provider = Some(OneOf::Left(true));
+        // Moving a view file updates the `render()` names that point to it.
+        let renames = FileOperationRegistrationOptions {
+            filters: vec![
+                FileOperationFilter {
+                    scheme: Some("file".into()),
+                    pattern: FileOperationPattern {
+                        glob: "**/*.php".into(),
+                        matches: Some(FileOperationPatternKind::File),
+                        options: None,
+                    },
+                },
+                FileOperationFilter {
+                    scheme: Some("file".into()),
+                    pattern: FileOperationPattern {
+                        glob: "**".into(),
+                        matches: Some(FileOperationPatternKind::Folder),
+                        options: None,
+                    },
+                },
+            ],
+        };
+        caps.workspace = Some(WorkspaceServerCapabilities {
+            workspace_folders: None,
+            file_operations: Some(WorkspaceFileOperationsServerCapabilities {
+                will_rename: Some(renames.clone()),
+                did_rename: Some(renames),
+                ..Default::default()
+            }),
+        });
     }
     caps
 }
@@ -515,6 +544,20 @@ impl State {
                     }
                 }
             }
+            DidRenameFiles::METHOD => {
+                // The edits were made in `willRenameFiles`; read the files
+                // at their new places and the project again.
+                let p: RenameFilesParams = serde_json::from_value(n.params)?;
+                for f in &p.files {
+                    let Ok(new_uri) = f.new_uri.parse::<Uri>() else { continue };
+                    if let Some(text) = uri::to_path(&new_uri).and_then(|p| std::fs::read_to_string(p).ok()) {
+                        self.update_index(&new_uri, &text);
+                    }
+                }
+                if self.model.is_some() {
+                    self.start_build();
+                }
+            }
             DidChangeWatchedFiles::METHOD => {
                 let p: DidChangeWatchedFilesParams = serde_json::from_value(n.params)?;
                 for c in &p.changes {
@@ -583,6 +626,10 @@ impl State {
             ExecuteCommand::METHOD => {
                 let p: ExecuteCommandParams = serde_json::from_value(req.params)?;
                 self.execute_command(&p)
+            }
+            WillRenameFiles::METHOD => {
+                let p: RenameFilesParams = serde_json::from_value(req.params)?;
+                serde_json::to_value(self.rename_edits(&p))?
             }
             WorkspaceSymbolRequest::METHOD => {
                 let p: WorkspaceSymbolParams = serde_json::from_value(req.params)?;
@@ -803,6 +850,43 @@ impl State {
             return Some(WorkspaceEdit { changes: Some(map), ..Default::default() });
         }
         Some(WorkspaceEdit { document_changes: Some(DocumentChanges::Operations(ops)), ..Default::default() })
+    }
+
+    /// `workspace/willRenameFiles`: new names for the views that move.
+    fn rename_edits(&self, p: &RenameFilesParams) -> Option<WorkspaceEdit> {
+        let model = self.model.as_ref()?;
+        let moves: Vec<feat::moves::Move> = p
+            .files
+            .iter()
+            .filter_map(|f| {
+                let from = uri::to_path(&f.old_uri.parse().ok()?)?;
+                let to = uri::to_path(&f.new_uri.parse().ok()?)?;
+                Some(feat::moves::Move::new(&from, &to))
+            })
+            .collect();
+        let read = |path: &Path| -> Option<String> {
+            let u = uri::from_path(path)?;
+            self.doc_text(&u)
+        };
+        let started = std::time::Instant::now();
+        let files = feat::moves::workspace_edits(model, &moves, &read);
+        log(3, format!("willRenameFiles: {} file(s) to edit in {} ms", files.len(), started.elapsed().as_millis()));
+        if files.is_empty() {
+            return None;
+        }
+        #[allow(clippy::mutable_key_type)] // the LSP type is keyed by Uri
+        let mut map: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
+        for (path, edits) in files {
+            let Some(u) = uri::from_path(&path) else { continue };
+            map.insert(
+                u,
+                edits
+                    .into_iter()
+                    .map(|(span, text)| TextEdit { range: span.to_lsp(self.encoding), new_text: text })
+                    .collect(),
+            );
+        }
+        Some(WorkspaceEdit { changes: Some(map), ..Default::default() })
     }
 
     fn code_actions(&self, p: &CodeActionParams) -> Option<CodeActionResponse> {

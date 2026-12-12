@@ -60,7 +60,7 @@ fn declares_class(root: Node) -> bool {
 }
 
 /// The nearest ancestor directory named `views` (or `mail`).
-fn view_root_of(path: &Path) -> Option<PathBuf> {
+pub(crate) fn view_root_of(path: &Path) -> Option<PathBuf> {
     let mut cur = path.parent();
     while let Some(d) = cur {
         if matches!(d.file_name().and_then(|n| n.to_str()), Some("views" | "mail")) {
@@ -877,7 +877,7 @@ pub fn expr_hover(ctx: &Ctx, e: &ViewExpr) -> Option<(String, Span)> {
 
 /// Every view-name string in the file, with its base, the render call it
 /// ends up in, and whether it is the call's argument itself.
-fn view_strings<'t>(ctx: &Ctx<'t>) -> Vec<(StringLit<'t>, ViewBase, Option<Node<'t>>, bool)> {
+pub(crate) fn view_strings<'t>(ctx: &Ctx<'t>) -> Vec<(StringLit<'t>, ViewBase, Option<Node<'t>>, bool)> {
     let mut out = vec![];
     for node in syntax::strings_in(ctx.tree.root_node()) {
         let Some(lit) = syntax::lit_of(node, ctx.src) else { continue };

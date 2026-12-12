@@ -1,0 +1,7 @@
+{
+    "name": "example/types",
+    "type": "project",
+    "require": {
+        "yiisoft/yii2": "~2.0.45"
+    }
+}
