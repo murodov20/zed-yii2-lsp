@@ -248,7 +248,11 @@ impl Autoload {
     /// Whether some mapping covers this class's namespace, i.e. we know where
     /// the file must be. Used to decide whether "class not found" is safe.
     pub fn covers(&self, class: &str) -> bool {
-        !self.files_for(class).is_empty()
+        let rel = class.trim_start_matches('\\').replace('\\', "/");
+        self.psr4.iter().any(|(prefix, dir)| {
+            let prefix_path = prefix.replace('\\', "/");
+            (prefix_path.is_empty() || rel.starts_with(&format!("{prefix_path}/"))) && dir.is_dir()
+        })
     }
 }
 

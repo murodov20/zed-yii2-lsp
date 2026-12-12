@@ -570,3 +570,36 @@ fn rbac_and_assets() {
     assert!(l.contains(&"app\\assets\\AppAsset".to_string()), "{l:?}");
     c.shutdown();
 }
+
+#[test]
+fn class_strings_and_missing_includes() {
+    let root = temp_copy("basic");
+    let cfg = root.join("config/console.php");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace(
+        "$db = require __DIR__ . '/db.php';",
+        "$db = require __DIR__ . '/db.php';\n$local = require __DIR__ . '/console-local.php';\n$gone = require __DIR__ . '/gone.php';\nif (file_exists(__DIR__ . '/opt.php')) { require __DIR__ . '/opt.php'; }",
+    );
+    let text =
+        text.replace("'db' => $db,", "'db' => $db,\n        'mutex' => ['class' => 'app\\components\\Settings'],");
+    std::fs::write(&cfg, &text).unwrap();
+
+    let mut c = Client::start();
+    c.initialize(&root);
+    let text = c.open(&cfg);
+    let mut diags = codes(&c.diagnostics(&cfg, 3));
+    diags.sort();
+    assert_eq!(diags.len(), 3, "{diags:?}");
+    let has = |code: &str, text: &str| diags.iter().any(|d| d.starts_with(code) && d.contains(text));
+    assert!(has("missing-config-file:", "console-local.php") && has("missing-config-file:", "php init"), "{diags:?}");
+    assert!(has("missing-config-file:", "gone.php"), "{diags:?}");
+    assert!(has("unknown-class:", "Queue"), "{diags:?}");
+
+    let md = hover_at(&mut c, &cfg, &text, "'app\\components\\Settings'", 3);
+    assert!(md.contains("app\\components\\Settings"), "{md}");
+    let d = definition_at(&mut c, &cfg, &text, "'app\\components\\Settings'", 3);
+    assert!(d.iter().any(|u| u.ends_with("components/Settings.php")), "{d:?}");
+    let l = complete_at(&mut c, &cfg, &text, "'app\\components\\Settings'", "'app\\comp".len());
+    assert!(l.contains(&"app\\components\\Settings".to_string()), "{l:?}");
+    c.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}

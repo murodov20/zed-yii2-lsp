@@ -3,6 +3,7 @@
 
 pub mod aliases;
 pub mod assets;
+pub mod classes;
 pub mod config_keys;
 pub mod i18n;
 pub mod infer;
@@ -29,6 +30,7 @@ enum Meaning {
     Key(config_keys::KeyRef),
     Rbac(rbac::RbacRef),
     Asset(assets::AssetRef),
+    ClassName,
     Attr(models::AttrRef),
     Alias,
 }
@@ -58,6 +60,9 @@ fn meaning(ctx: &Ctx, sc: &StringContext) -> Option<Meaning> {
     if let Some(r) = config_keys::detect(ctx, sc) {
         return Some(Meaning::Key(r));
     }
+    if classes::detect(ctx, sc) {
+        return Some(Meaning::ClassName);
+    }
     if sc.lit.prefix.starts_with('@') || sc.lit.value.as_deref().map(|v| v.starts_with('@')).unwrap_or(false) {
         return Some(Meaning::Alias);
     }
@@ -74,6 +79,7 @@ pub fn complete(ctx: &Ctx, offset: usize) -> Vec<Item> {
             Some(Meaning::Key(r)) => config_keys::complete(ctx, &sc, &r),
             Some(Meaning::Rbac(r)) => rbac::complete(ctx, &sc, &r),
             Some(Meaning::Asset(r)) => assets::complete(ctx, &sc, &r),
+            Some(Meaning::ClassName) => classes::complete(ctx, &sc),
             Some(Meaning::Attr(r)) => models::complete(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::complete(ctx, &sc.lit, false),
             None => vec![],
@@ -105,6 +111,7 @@ pub fn hover(ctx: &Ctx, offset: usize) -> Option<(String, Span)> {
             Meaning::Key(r) => config_keys::hover(ctx, &sc, &r),
             Meaning::Rbac(r) => rbac::hover(ctx, &sc, &r),
             Meaning::Asset(r) => assets::hover(ctx, &sc, &r),
+            Meaning::ClassName => classes::hover(ctx, &sc),
             Meaning::Attr(r) => models::hover(ctx, &sc, &r),
             Meaning::Alias => aliases::hover(ctx, &sc.lit),
         }?;
@@ -126,6 +133,7 @@ pub fn definition(ctx: &Ctx, offset: usize) -> Vec<Target> {
             Some(Meaning::Key(r)) => config_keys::definition(ctx, &sc, &r),
             Some(Meaning::Rbac(r)) => rbac::definition(ctx, &sc, &r),
             Some(Meaning::Asset(r)) => assets::definition(ctx, &sc, &r),
+            Some(Meaning::ClassName) => classes::definition(ctx, &sc),
             Some(Meaning::Attr(r)) => models::definition(ctx, &sc, &r),
             Some(Meaning::Alias) => aliases::definition(ctx, &sc.lit, offset),
             None => vec![],
@@ -153,6 +161,7 @@ pub fn diagnostics(ctx: &Ctx) -> Vec<Diag> {
     out.extend(config_keys::diagnostics(ctx));
     out.extend(rbac::diagnostics(ctx));
     out.extend(assets::diagnostics(ctx));
+    out.extend(classes::diagnostics(ctx));
     out.extend(models::diagnostics(ctx));
     out
 }
