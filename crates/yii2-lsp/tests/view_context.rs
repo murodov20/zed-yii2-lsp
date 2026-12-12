@@ -106,7 +106,8 @@ fn apply(ws: &Workspace, file: &str, a: &Action) -> String {
         for (s, e, t) in edits {
             out.replace_range(s..e, &t);
         }
-        out
+        // Fixtures may be checked out with CRLF line endings.
+        out.replace("\r\n", "\n")
     })
 }
 

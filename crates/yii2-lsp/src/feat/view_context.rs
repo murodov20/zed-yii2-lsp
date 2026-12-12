@@ -1503,8 +1503,11 @@ fn add_params_action(ctx: &Ctx, c: &CallCheck) -> Option<Action> {
         Some(arr) if arr.kind() == "array_creation_expression" => match php::named_children(arr).last() {
             Some(last) => {
                 let multiline = php::text(arr, ctx.src).contains('\n');
-                let sep =
-                    if multiline { format!(",\n{}", line_indent(ctx.src, last.start_byte())) } else { ", ".into() };
+                let sep = if multiline {
+                    format!(",{}{}", eol(ctx.src), line_indent(ctx.src, last.start_byte()))
+                } else {
+                    ", ".into()
+                };
                 (last.end_byte(), format!("{sep}{}", pairs.join(&sep)))
             }
             None => {
@@ -1592,6 +1595,15 @@ pub fn actions(ctx: &Ctx, start: usize, end: usize) -> Vec<Action> {
     out
 }
 
+/// The file's line ending.
+fn eol(src: &str) -> &'static str {
+    if src.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
 /// Where tags go: after the `<?php` line.
 fn tags_insert_point(ctx: &Ctx) -> Option<usize> {
     let open = ctx.src.find("<?php")?;
@@ -1662,7 +1674,8 @@ fn var_tags_action(ctx: &Ctx) -> Option<Action> {
     }
     if !lines.is_empty() {
         let at = tags_insert_point(ctx)?;
-        changes.insert(0, Change::Insert { path: ctx.path.clone(), at: span_at(ctx.src, at, at), text: lines });
+        let text = lines.replace('\n', eol(ctx.src));
+        changes.insert(0, Change::Insert { path: ctx.path.clone(), at: span_at(ctx.src, at, at), text });
     }
     if changes.is_empty() {
         return None;
@@ -1684,7 +1697,8 @@ fn context_var_action(ctx: &Ctx) -> Option<Action> {
         return None;
     }
     let at = tags_insert_point(ctx)?;
-    let text = format!("/** @var {} $context */\n$context = $this->context;\n", union_text(&classes));
+    let nl = eol(ctx.src);
+    let text = format!("/** @var {} $context */{nl}$context = $this->context;{nl}", union_text(&classes));
     Some(Action {
         title: "Add a typed $context variable for $this->context".into(),
         kind: ActionKind::Refactor,
