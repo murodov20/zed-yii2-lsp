@@ -30,7 +30,7 @@ pub struct Settings {
     pub aliases: BTreeMap<String, String>,
     /// Optional second layer: run PHP to read what static analysis can't.
     pub php: Option<PhpSettings>,
-    /// IDE helper stubs in `.yii2-lsp/`.
+    /// IDE helper stubs in `.zed/.yii2-lsp/`.
     pub stubs: Option<StubSettings>,
     /// Diagnostic code -> "error" | "warning" | "info" | "hint" | "off".
     pub diagnostics: BTreeMap<String, String>,
@@ -61,7 +61,7 @@ impl Default for PhpSettings {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StubSettings {
-    /// Write `.yii2-lsp/_ide_helper.php` automatically (default true).
+    /// Write the IDE helper files in `.zed/.yii2-lsp/` automatically (default true).
     pub write: Option<bool>,
 }
 
