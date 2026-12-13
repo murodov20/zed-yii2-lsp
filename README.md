@@ -83,7 +83,7 @@ types too:
   with generics in their own PHPDoc (relations since 2.0.54), which phpactor and
   Intelephense read.
 - For older Yii releases, the stub file types `Yii::createObject()` with `@template`, and
-  `.yii2-lsp/.phpstorm.meta.php` does the same for Intelephense (and PhpStorm).
+  `.zed/.yii2-lsp/.phpstorm.meta.php` does the same for Intelephense (and PhpStorm).
 - A code action on `$post = Post::find()->...->one();` adds `/** @var \app\models\Post|null $post */`,
   and one on the header of a custom query class adds `@method Post|null one($db = null)` and
   `@method Post[] all($db = null)` (as Gii does), when exactly one model's `find()`
@@ -138,12 +138,40 @@ checked. Reads guarded by `isset()`, `empty()` or `??` count as optional.
 
 **Workspace symbols**: components, routes, tables, params, aliases and RBAC items.
 
-**IDE helper stubs**: the server writes `.yii2-lsp/_ide_helper.php` (with a `.gitignore`
-that ignores the folder) so that phpactor or Intelephense know the type of each
-`Yii::$app->component` and of `Yii::$app->user->identity`. It is never loaded by your
-application, it is rewritten only when your config changes, and it declares `class Yii`
-only if your project does not have its own. Turn it off with `"stubs": {"write": false}`;
-then the code action on `Yii::$app` creates it on demand.
+**IDE helper stubs**: the server writes its generated files into the `.zed` folder of
+the folder you opened in Zed, so that phpactor or Intelephense know the type of each
+`Yii::$app->component` and of `Yii::$app->user->identity`:
+
+```
+.zed/.yii2-lsp/
+├── .gitignore            # "*": nothing here is committed
+├── _ide_helper.php       # the stub class Yii: $app is any of the applications below
+├── .phpstorm.meta.php    # Yii::createObject() types
+├── shop/                 # one folder per Yii 2 project, named after its path
+│   └── _ide_helper.php   # namespace yii2lsp\Shop: one class per application
+└── sites-admin/          # the project in sites/admin
+    └── _ide_helper.php   # namespace yii2lsp\SitesAdmin
+```
+
+The project folder is the project's path inside the opened folder with `/` turned into
+`-`; a project in the opened folder itself uses the folder's name. Each project's classes
+live in their own namespace, so several Yii 2 projects in one folder don't clash. The files
+are never loaded by your application, they are rewritten only when your config changes, and
+`class Yii` is declared only for projects that don't have their own. Folders of projects that
+are gone are removed, and so is the `.yii2-lsp/` folder older versions wrote into the
+project itself (only the files the server wrote; anything else stays). Turn writing off with
+`"stubs": {"write": false}`; then the code action on `Yii::$app` creates the files on demand.
+
+With several Yii 2 projects in one opened folder there is one `class Yii` for all of them,
+so phpactor or Intelephense see `Yii::$app` as any of the projects' applications and offer
+components of the other projects too. Open each project as its own Zed folder if that
+bothers you.
+
+Intelephense (`intelephense.files.exclude`) and phpactor (`indexer.exclude_patterns`) don't
+exclude `.zed` by default, so they index these files. If you changed those settings and the
+types don't show up, add the folder back: in phpactor set
+`"indexer.stub_paths": ["%project_root%/.zed/.yii2-lsp"]`; in Intelephense add the folder to
+`intelephense.environment.includePaths`.
 
 ### Diagnostics
 
@@ -194,11 +222,12 @@ to read the final config:
 
 This **runs your project's bootstrap code** (entry script, config files and what they
 include), so it is off by default. The server puts a helper before the entry script
-(`-d auto_prepend_file=.yii2-lsp/capture.php`) that replaces `yii\base\Application`, so
+(`-d auto_prepend_file=.zed/.yii2-lsp/<project>/capture.php`) that replaces `yii\base\Application`, so
 the application only reports its config and exits: no request is handled and no console
 command runs. For Docker, use for example
 `"command": ["docker", "compose", "exec", "-T", "app", "php"]` and
-`"pathMap": {"/home/me/project": "/app"}`. Problems are reported in the server log; the
+`"pathMap": {"/home/me/project": "/app"}` (the container must see the opened folder,
+since the helper lives in its `.zed` folder). Problems are reported in the server log; the
 static result is kept.
 
 ### Playing nicely with other PHP servers
@@ -207,7 +236,7 @@ static result is kept.
 - It never announces rename, document symbols/outline, document highlight or formatting
   (Zed sends those to the first PHP server only, and they belong to phpactor/Intelephense).
 - It answers only at the Yii-specific places listed above.
-- The only files it writes are in `.yii2-lsp/` (stubs, `.phpstorm.meta.php` and, with
+- The only files it writes are in `.zed/.yii2-lsp/` (stubs, `.phpstorm.meta.php` and, with
   `php.enabled`, the capture helper); other files change only through code actions you
   pick and view renames you make. Intelephense may report the stub's `class Yii` as a duplicate of
   `vendor/yiisoft/yii2/Yii.php`; that warning is harmless. If it bothers you, exclude
@@ -380,7 +409,9 @@ kalitlari, RBAC nomlari, asset fayllari.
   o'zgartirsangiz, unga ishora qiluvchi `render()`, layout va `compose()` nomlari
   yangilanadi (faqat aniq bitta faylga ishora qiluvchi oddiy nomlar). Zed'dan tashqarida
   ko'chirilgan fayllar uchun `view-not-found` quick fix bor.
-- Faqat `.yii2-lsp/` papkasiga yozadi (`Yii::$app` turlari uchun stub fayl).
+- Faqat ochilgan papkaning `.zed/.yii2-lsp/` papkasiga yozadi (`Yii::$app` turlari uchun
+  stub fayllar). Bitta papkada bir nechta Yii 2 loyiha bo'lsa, har biriga alohida ichki
+  papka ochiladi va ularning klasslari aralashmaydi.
 - Har bir diagnostikani `diagnostics` sozlamasida o'chirish yoki darajasini o'zgartirish
   mumkin.
 

@@ -157,13 +157,9 @@ pub fn parse_output(out: &str, map: &BTreeMap<String, String>) -> Option<Capture
 }
 
 /// Runs the entry script and returns what it reported, or why it failed.
-pub fn capture(root: &Path, entry: &Path, php: &PhpSettings) -> Result<Captured, String> {
-    let dir = root.join(crate::feat::stubs::DIR);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        let _ = std::fs::write(&ignore, "*\n");
-    }
+/// `dir` is the project's folder for generated files (see [`crate::feat::stubs`]).
+pub fn capture(dir: &Path, entry: &Path, php: &PhpSettings) -> Result<Captured, String> {
+    crate::feat::stubs::ensure_dir(dir)?;
     let helper = dir.join(HELPER);
     if std::fs::read_to_string(&helper).ok().as_deref() != Some(HELPER_SOURCE) {
         std::fs::write(&helper, HELPER_SOURCE).map_err(|e| e.to_string())?;
@@ -182,7 +178,7 @@ pub fn capture(root: &Path, entry: &Path, php: &PhpSettings) -> Result<Captured,
         .arg("-d")
         .arg("display_errors=stderr")
         .arg(to_php(entry, &php.path_map))
-        .current_dir(entry.parent().unwrap_or(root))
+        .current_dir(entry.parent().unwrap_or(dir))
         .env("YII2_LSP", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -324,10 +320,10 @@ fn from_json(v: &serde_json::Value) -> crate::eval::Value {
 }
 
 /// Runs layer 2 for every application with an entry script.
-pub fn enrich(root: &Path, apps: &mut [App], php: &PhpSettings, notes: &mut Vec<String>) {
+pub fn enrich(dir: &Path, apps: &mut [App], php: &PhpSettings, notes: &mut Vec<String>) {
     for app in apps.iter_mut() {
         let Some(entry) = app.entry.clone() else { continue };
-        match capture(root, &entry, php) {
+        match capture(dir, &entry, php) {
             Ok(c) => merge(app, &c),
             Err(e) => notes.push(format!("php: {e}")),
         }

@@ -1,16 +1,30 @@
-//! IDE helper stubs: `.yii2-lsp/_ide_helper.php` tells the main PHP server
-//! (Intelephense, phpactor, ...) which components `Yii::$app` has in this
-//! project. The file is never loaded by the application.
+//! Generated helper files in `<workspace folder>/.zed/.yii2-lsp/`:
+//!
+//! - `_ide_helper.php`: the stub `class Yii`, whose `$app` is any of the
+//!   workspace's applications, and a generic `Yii::createObject()`;
+//! - `.phpstorm.meta.php`: the same `createObject()` hint for servers that
+//!   read PhpStorm metadata;
+//! - `<project>/_ide_helper.php`, one folder per Yii 2 project: one class per
+//!   application with a `@property` for each component, in the namespace
+//!   `yii2lsp\<Project>` so that several projects don't clash;
+//! - `<project>/capture.php` with the optional PHP layer.
+//!
+//! They tell the main PHP server (Intelephense, phpactor, ...) what
+//! `Yii::$app` holds. The application never loads them.
 
 use crate::engine::{Action, ActionKind, Ctx, CMD_GENERATE_STUBS};
-use crate::project::{AppKind, Root};
+use crate::project::{AppKind, Root, Workspace};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+pub const ZED_DIR: &str = ".zed";
 pub const DIR: &str = ".yii2-lsp";
 pub const FILE: &str = "_ide_helper.php";
 /// PhpStorm-style metadata (read by Intelephense and PhpStorm).
 pub const META_FILE: &str = ".phpstorm.meta.php";
+/// Files we may write; only these are ever removed again.
+const OWN_FILES: [&str; 4] = [FILE, META_FILE, crate::runtime::HELPER, ".gitignore"];
 
 /// `Yii::createObject(Foo::class)` and `Yii::$container->get(Foo::class)`
 /// return a `Foo`. Older Yii releases (before 2.0.53) don't say so in their
@@ -37,24 +51,91 @@ fn studly(name: &str) -> String {
 }
 
 /// True if the project defines its own `class Yii` (outside `vendor/` and
-/// outside our stub folder): then we must not add another one.
+/// outside our folder): then we must not add another one.
 pub fn project_defines_yii(root: &Root) -> bool {
     root.index.get("Yii").map(|c| !c.vendor && !c.file.components().any(|p| p.as_os_str() == DIR)).unwrap_or(false)
 }
 
-/// The stub file content, or `None` when the root has no application.
-pub fn render(root: &Root) -> Option<String> {
+/// `<folder>/.zed/.yii2-lsp/<project>` for the project at `root`. `folder` is
+/// the workspace folder holding it (or below it, when Zed was opened inside
+/// the project). `<project>` is the project's path inside the folder with
+/// `/` turned into `-` (the folder's own name for the folder itself), and
+/// gets `-2`, `-3`, ... if `taken` already has it.
+pub fn project_dir(folders: &[PathBuf], root: &Path, taken: &BTreeSet<PathBuf>) -> PathBuf {
+    let folder = folders
+        .iter()
+        .filter(|f| root.starts_with(f))
+        .max_by_key(|f| f.components().count())
+        .or_else(|| folders.iter().find(|f| f.starts_with(root)))
+        .map(|f| f.as_path())
+        .unwrap_or(root);
+    let rel: Vec<String> = root
+        .strip_prefix(folder)
+        .map(|r| r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    let raw = if rel.is_empty() {
+        root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        rel.join("-")
+    };
+    let mut slug: String =
+        raw.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+    if slug.is_empty() || slug.starts_with('.') {
+        slug.insert(0, '_');
+    }
+    let base = folder.join(ZED_DIR).join(DIR);
+    let mut dir = base.join(&slug);
+    let mut n = 2;
+    while taken.contains(&dir) {
+        dir = base.join(format!("{slug}-{n}"));
+        n += 1;
+    }
+    dir
+}
+
+/// The shared `.yii2-lsp` folder above a project folder.
+fn base_of(project_dir: &Path) -> &Path {
+    project_dir.parent().unwrap_or(project_dir)
+}
+
+/// Creates `dir` and a `.gitignore` that keeps the whole `.yii2-lsp` folder
+/// out of git.
+pub fn ensure_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let top = dir.ancestors().find(|a| a.file_name().is_some_and(|n| n == DIR)).unwrap_or(dir);
+    let ignore = top.join(".gitignore");
+    if !ignore.exists() {
+        std::fs::write(&ignore, "*\n").map_err(|e| format!("{}: {e}", ignore.display()))?;
+    }
+    Ok(())
+}
+
+/// The PHP namespace of a project's classes: `yii2lsp\<Project>`.
+pub fn namespace(root: &Root) -> String {
+    let name = root.stub_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut ns = studly(&name);
+    if ns.is_empty() || ns.starts_with(|c: char| c.is_ascii_digit()) {
+        ns.insert(0, 'P');
+    }
+    format!("yii2lsp\\{ns}")
+}
+
+/// The project file (one class per application) and the application
+/// classes, or `None` when the project has no application.
+pub fn render_project(root: &Root) -> Option<(String, Vec<String>)> {
     if root.apps.is_empty() {
         return None;
     }
+    let ns = namespace(root);
     let mut out = String::new();
     out.push_str("<?php\n");
     out.push_str("// Generated by yii2-lsp so that PHP language servers know this project's\n");
-    out.push_str("// Yii::$app components. It is never loaded by the application and is\n");
-    out.push_str("// rewritten when the config changes. Do not edit.\n\n");
-    out.push_str("namespace yii2lsp {\n");
+    let _ = writeln!(out, "// Yii::$app components ({}).", root.path.display());
+    out.push_str("// It is never loaded by the application and is rewritten when the config\n");
+    out.push_str("// changes. Do not edit.\n\n");
+    let _ = writeln!(out, "namespace {ns} {{");
     let mut app_classes = vec![];
-    let mut used = std::collections::BTreeSet::new();
+    let mut used = BTreeSet::new();
     for app in &root.apps {
         let mut base = studly(&app.name);
         if base.is_empty() {
@@ -95,56 +176,149 @@ pub fn render(root: &Root) -> Option<String> {
             let _ = writeln!(out, "    /**\n     * @property \\{identity}|null $identity\n     */");
             let _ = writeln!(out, "    class {u} extends \\{parent}\n    {{\n    }}\n");
         }
-        app_classes.push(format!("\\yii2lsp\\{class}"));
+        app_classes.push(format!("\\{ns}\\{class}"));
     }
     out.push_str("}\n");
-    if !project_defines_yii(root) {
-        out.push_str("\nnamespace {\n");
-        out.push_str("    class Yii extends \\yii\\BaseYii\n    {\n");
-        let _ = writeln!(out, "        /**\n         * @var {}\n         */", app_classes.join("|"));
-        out.push_str("        public static $app;\n\n");
-        out.push_str(concat!(
-            "        /**\n",
-            "         * @template T of object\n",
-            "         * @param class-string<T>|array{class: class-string<T>}|callable(): T $type\n",
-            "         * @param array $params\n",
-            "         * @return T\n",
-            "         */\n",
-            "        public static function createObject($type, array $params = [])\n",
-            "        {\n",
-            "        }\n",
-        ));
-        out.push_str("    }\n}\n");
-    }
-    Some(out)
+    Some((out, app_classes))
 }
 
-/// Writes the stub file when its content changed. Returns the path written.
-pub fn write(root: &Root) -> Result<Option<PathBuf>, String> {
-    let Some(content) = render(root) else { return Ok(None) };
-    let dir = root.path.join(DIR);
-    let file = dir.join(FILE);
-    let meta = dir.join(META_FILE);
-    let meta_ok = std::fs::read_to_string(&meta).ok().as_deref() == Some(META);
-    if meta_ok && std::fs::read_to_string(&file).ok().as_deref() == Some(content.as_str()) {
-        return Ok(None);
+/// The shared file with the stub `class Yii`: `$app` is any of the given
+/// application classes.
+pub fn render_shared(app_classes: &[String]) -> String {
+    let mut out = String::new();
+    out.push_str("<?php\n");
+    out.push_str("// Generated by yii2-lsp so that PHP language servers know what Yii::$app\n");
+    out.push_str("// holds (see the project folders next to this file). It is never loaded by\n");
+    out.push_str("// the application. Do not edit.\n\n");
+    out.push_str("namespace {\n");
+    out.push_str("    class Yii extends \\yii\\BaseYii\n    {\n");
+    let _ = writeln!(out, "        /**\n         * @var {}\n         */", app_classes.join("|"));
+    out.push_str("        public static $app;\n\n");
+    out.push_str(concat!(
+        "        /**\n",
+        "         * @template T of object\n",
+        "         * @param class-string<T>|array{class: class-string<T>}|callable(): T $type\n",
+        "         * @param array $params\n",
+        "         * @return T\n",
+        "         */\n",
+        "        public static function createObject($type, array $params = [])\n",
+        "        {\n",
+        "        }\n",
+    ));
+    out.push_str("    }\n}\n");
+    out
+}
+
+/// Writes `content` unless the file already has it. Returns true if written.
+fn put(path: &Path, content: &str) -> Result<bool, String> {
+    if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
+        return Ok(false);
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        std::fs::write(&ignore, "*\n").map_err(|e| format!("{}: {e}", ignore.display()))?;
+    if let Some(dir) = path.parent() {
+        ensure_dir(dir)?;
     }
-    if !meta_ok {
-        std::fs::write(&meta, META).map_err(|e| format!("{}: {e}", meta.display()))?;
+    std::fs::write(path, content).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// True for a file this server wrote (by name and content).
+fn is_ours(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return false };
+    if !OWN_FILES.contains(&name) {
+        return false;
     }
-    std::fs::write(&file, content).map_err(|e| format!("{}: {e}", file.display()))?;
-    Ok(Some(file))
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    if name == ".gitignore" {
+        return text == "*\n";
+    }
+    text.chars().take(400).collect::<String>().contains("yii2-lsp")
+}
+
+/// Removes our files from `dir`, then `dir` if that left it empty. Anything
+/// else in it is kept.
+fn remove_ours(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_file() && is_ours(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+/// Older versions wrote `<project>/.yii2-lsp/`; remove what they left.
+pub fn remove_legacy(root: &Root) {
+    let old = root.path.join(DIR);
+    if old.is_dir() && !root.stub_dir.starts_with(&old) {
+        remove_ours(&old);
+    }
+}
+
+/// Writes the helper files of every Yii 2 project in the workspace that has
+/// them switched on (all of them with `force`), removes folders of projects
+/// that are gone and the folders older versions left in the projects.
+/// Returns the files written and the errors.
+pub fn write_workspace(ws: &Workspace, force: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let mut written = vec![];
+    let mut errors = vec![];
+    let yii2: Vec<&Root> = ws.roots.iter().filter(|r| r.enabled && r.versions.yii2).collect();
+    for root in &yii2 {
+        remove_legacy(root);
+    }
+    // Group by the shared folder.
+    let mut groups: BTreeMap<PathBuf, Vec<&Root>> = BTreeMap::new();
+    for root in &yii2 {
+        groups.entry(base_of(&root.stub_dir).to_path_buf()).or_default().push(root);
+    }
+    let mut note = |r: Result<bool, String>, path: &Path| match r {
+        Ok(true) => written.push(path.to_path_buf()),
+        Ok(false) => {}
+        Err(e) => errors.push(e),
+    };
+    for (base, roots) in groups {
+        // Folders of projects that no longer exist.
+        let current: BTreeSet<&Path> = roots.iter().map(|r| r.stub_dir.as_path()).collect();
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && !current.contains(p.as_path()) {
+                    remove_ours(&p);
+                }
+            }
+        }
+        let mut app_classes = vec![];
+        let mut any = false;
+        for root in roots.iter().filter(|r| force || r.settings.write_stubs()) {
+            let Some((content, classes)) = render_project(root) else { continue };
+            any = true;
+            let file = root.stub_dir.join(FILE);
+            note(put(&file, &content), &file);
+            if !project_defines_yii(root) {
+                app_classes.extend(classes);
+            }
+        }
+        if !any {
+            continue;
+        }
+        let meta = base.join(META_FILE);
+        note(put(&meta, META), &meta);
+        let shared = base.join(FILE);
+        if app_classes.is_empty() {
+            if shared.is_file() && is_ours(&shared) {
+                let _ = std::fs::remove_file(&shared);
+            }
+        } else {
+            note(put(&shared, &render_shared(&app_classes)), &shared);
+        }
+    }
+    (written, errors)
 }
 
 /// "Generate Yii::$app type hints" on `Yii::$app` when the stub file is
 /// missing (for example when writing stubs is switched off).
 pub fn actions(ctx: &Ctx, start: usize, _end: usize) -> Vec<Action> {
-    if ctx.root.apps.is_empty() || ctx.root.path.join(DIR).join(FILE).exists() {
+    if ctx.root.apps.is_empty() || ctx.root.stub_dir.join(FILE).exists() {
         return vec![];
     }
     let line_start = ctx.src[..start.min(ctx.src.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
@@ -153,7 +327,7 @@ pub fn actions(ctx: &Ctx, start: usize, _end: usize) -> Vec<Action> {
         return vec![];
     }
     vec![Action {
-        title: "Yii2: generate Yii::$app type hints (.yii2-lsp/_ide_helper.php)".into(),
+        title: "Yii2: generate Yii::$app type hints (.zed/.yii2-lsp)".into(),
         kind: ActionKind::Refactor,
         changes: vec![],
         command: Some((CMD_GENERATE_STUBS.into(), vec![])),
@@ -164,6 +338,26 @@ pub fn actions(ctx: &Ctx, start: usize, _end: usize) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_folders() {
+        let ws = PathBuf::from("/w");
+        let folders = vec![ws.clone()];
+        let none = BTreeSet::new();
+        assert_eq!(project_dir(&folders, Path::new("/w"), &none), PathBuf::from("/w/.zed/.yii2-lsp/w"));
+        assert_eq!(
+            project_dir(&folders, Path::new("/w/sites/shop"), &none),
+            PathBuf::from("/w/.zed/.yii2-lsp/sites-shop")
+        );
+        // Zed opened inside the project.
+        assert_eq!(
+            project_dir(&[PathBuf::from("/p/frontend")], Path::new("/p"), &none),
+            PathBuf::from("/p/frontend/.zed/.yii2-lsp/p")
+        );
+        let taken: BTreeSet<PathBuf> = [PathBuf::from("/w/.zed/.yii2-lsp/a-b")].into_iter().collect();
+        assert_eq!(project_dir(&folders, Path::new("/w/a/b"), &taken), PathBuf::from("/w/.zed/.yii2-lsp/a-b-2"));
+        assert_eq!(project_dir(&folders, Path::new("/w/.hidden"), &none), PathBuf::from("/w/.zed/.yii2-lsp/_.hidden"));
+    }
 
     #[test]
     fn studly_names() {

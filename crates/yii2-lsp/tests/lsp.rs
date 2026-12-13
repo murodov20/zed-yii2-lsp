@@ -465,19 +465,24 @@ fn stub_file_is_written() {
     let mut c = Client::start();
     c.options = json!({});
     c.initialize(&root);
-    let file = root.join(".yii2-lsp/_ide_helper.php");
+    let name = root.file_name().unwrap().to_str().unwrap().to_string();
+    let base = root.join(".zed/.yii2-lsp");
+    let file = base.join(&name).join("_ide_helper.php");
+    let shared = base.join("_ide_helper.php");
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !file.exists() && Instant::now() < deadline {
+    while !(file.exists() && shared.exists()) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     let stub = std::fs::read_to_string(&file).expect("stub file");
     assert!(stub.contains("@property \\app\\components\\Settings $settings"), "{stub}");
     assert!(stub.contains("@property \\app\\models\\User|null $identity"), "{stub}");
-    assert!(stub.contains("class Yii extends \\yii\\BaseYii"), "{stub}");
-    assert!(stub.contains("@return T") && stub.contains("public static function createObject("), "{stub}");
-    let meta = std::fs::read_to_string(root.join(".yii2-lsp/.phpstorm.meta.php")).expect("meta file");
+    let shared = std::fs::read_to_string(&shared).expect("shared file");
+    assert!(shared.contains("class Yii extends \\yii\\BaseYii"), "{shared}");
+    assert!(shared.contains("@return T") && shared.contains("public static function createObject("), "{shared}");
+    let meta = std::fs::read_to_string(base.join(".phpstorm.meta.php")).expect("meta file");
     assert!(meta.contains("override(\\yii\\BaseYii::createObject(0), map(['' => '@']));"), "{meta}");
-    assert_eq!(std::fs::read_to_string(root.join(".yii2-lsp/.gitignore")).unwrap(), "*\n");
+    assert_eq!(std::fs::read_to_string(base.join(".gitignore")).unwrap(), "*\n");
+    assert!(!root.join(".yii2-lsp").exists());
     c.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

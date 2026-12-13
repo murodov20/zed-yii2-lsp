@@ -428,14 +428,12 @@ impl State {
     fn on_model(&mut self, ws: Arc<Workspace>) {
         self.building = false;
         let has_yii2 = ws.has_yii2();
-        for root in &ws.roots {
-            if root.enabled && root.versions.yii2 && root.settings.write_stubs() {
-                match feat::stubs::write(root) {
-                    Ok(Some(p)) => log(2, format!("wrote {}", p.display())),
-                    Ok(None) => {}
-                    Err(e) => log(1, format!("could not write stubs: {e}")),
-                }
-            }
+        let (written, errors) = feat::stubs::write_workspace(&ws, false);
+        for p in written {
+            log(2, format!("wrote {}", p.display()));
+        }
+        for e in errors {
+            log(1, format!("could not write stubs: {e}"));
         }
         self.model = Some(ws);
         if has_yii2 && !self.features_on {
@@ -944,19 +942,18 @@ impl State {
         match p.command.as_str() {
             engine::CMD_GENERATE_STUBS => {
                 let Some(model) = self.model.clone() else { return serde_json::Value::Null };
-                let mut written = vec![];
-                for root in model.roots.iter().filter(|r| r.enabled && r.versions.yii2) {
-                    match feat::stubs::write(root) {
-                        Ok(Some(p)) => written.push(p.display().to_string()),
-                        Ok(None) => {
-                            let p = root.path.join(feat::stubs::DIR).join(feat::stubs::FILE);
-                            if p.is_file() {
-                                written.push(p.display().to_string());
-                            }
-                        }
-                        Err(e) => self.show_message(MessageType::ERROR, format!("Yii 2 stubs: {e}")),
-                    }
+                let (_, errors) = feat::stubs::write_workspace(&model, true);
+                for e in errors {
+                    self.show_message(MessageType::ERROR, format!("Yii 2 stubs: {e}"));
                 }
+                let written: Vec<String> = model
+                    .roots
+                    .iter()
+                    .filter(|r| r.enabled && r.versions.yii2)
+                    .map(|r| r.stub_dir.join(feat::stubs::FILE))
+                    .filter(|p| p.is_file())
+                    .map(|p| p.display().to_string())
+                    .collect();
                 if !written.is_empty() {
                     self.show_message(MessageType::INFO, format!("Yii 2 IDE helper: {}", written.join(", ")));
                 }

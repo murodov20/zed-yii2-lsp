@@ -85,6 +85,9 @@ pub struct App {
 #[derive(Clone, Debug, Serialize)]
 pub struct Root {
     pub path: PathBuf,
+    /// Where generated files of this project go:
+    /// `<workspace folder>/.zed/.yii2-lsp/<project>/`.
+    pub stub_dir: PathBuf,
     pub versions: VersionSet,
     pub enabled: bool,
     pub apps: Vec<App>,
@@ -142,6 +145,7 @@ impl Workspace {
                 None => {}
             }
         }
+        let mut used_slugs = BTreeSet::new();
         for dir in root_dirs {
             ws.dependencies.insert(dir.join("composer.json"));
             ws.dependencies.insert(dir.join("composer.lock"));
@@ -154,7 +158,9 @@ impl Workspace {
                     None => {}
                 }
             }
-            let root = build_root(&dir, settings, &mut ws.dependencies);
+            let stub_dir = crate::feat::stubs::project_dir(&ws.folders, &dir, &used_slugs);
+            used_slugs.insert(stub_dir.clone());
+            let root = build_root(&dir, stub_dir, settings, &mut ws.dependencies);
             ws.roots.push(root);
         }
         ws
@@ -291,11 +297,12 @@ impl Root {
     }
 }
 
-fn build_root(dir: &Path, settings: Settings, deps: &mut BTreeSet<PathBuf>) -> Root {
+fn build_root(dir: &Path, stub_dir: PathBuf, settings: Settings, deps: &mut BTreeSet<PathBuf>) -> Root {
     let versions = version::detect_root_versions(dir);
     let enabled = settings.enabled.unwrap_or(true);
     let mut root = Root {
         path: dir.to_path_buf(),
+        stub_dir,
         versions,
         enabled,
         apps: vec![],
@@ -323,7 +330,7 @@ fn build_root(dir: &Path, settings: Settings, deps: &mut BTreeSet<PathBuf>) -> R
     }
     let php = root.settings.php_settings();
     if php.enabled {
-        crate::runtime::enrich(dir, &mut apps, &php, &mut root.notes);
+        crate::runtime::enrich(&root.stub_dir, &mut apps, &php, &mut root.notes);
     }
     for app in &mut apps {
         for (name, alias) in &ext_aliases {
