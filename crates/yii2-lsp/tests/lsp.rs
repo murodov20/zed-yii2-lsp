@@ -116,13 +116,18 @@ impl Client {
     }
 
     fn initialize(&mut self, root: &Path) -> Value {
+        self.initialize_with(root, json!(["utf-8", "utf-16"]))
+    }
+
+    /// `initialize` offering only the given position encodings.
+    fn initialize_with(&mut self, root: &Path, encodings: Value) -> Value {
         let r = self.request(
             "initialize",
             json!({
                 "processId": null,
                 "rootUri": uri(root),
                 "capabilities": {
-                    "general": {"positionEncodings": ["utf-8", "utf-16"]},
+                    "general": {"positionEncodings": encodings},
                     "textDocument": {"completion": {"dynamicRegistration": true}},
                     "workspace": {
                         "didChangeWatchedFiles": {"dynamicRegistration": true},
@@ -139,11 +144,38 @@ impl Client {
 
     fn open(&mut self, path: &Path) -> String {
         let text = std::fs::read_to_string(path).unwrap();
+        self.open_text(path, &text);
+        text
+    }
+
+    fn open_text(&mut self, path: &Path, text: &str) {
         self.notify(
             "textDocument/didOpen",
             json!({"textDocument": {"uri": uri(path), "languageId": "php", "version": 1, "text": text}}),
         );
-        text
+    }
+
+    /// Sends a request and returns the whole response, error or not.
+    fn request_raw(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.write(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let msg = self.rx.recv_timeout(left).expect("no response from server");
+            if msg.get("method").is_some() {
+                if let Some(req_id) = msg.get("id") {
+                    self.write(json!({"jsonrpc": "2.0", "id": req_id, "result": null}));
+                } else {
+                    self.notes.push(msg);
+                }
+                continue;
+            }
+            if msg["id"] == json!(id) {
+                return msg;
+            }
+        }
     }
 
     /// Waits for the newest `publishDiagnostics` for `path` that has at least
@@ -712,5 +744,54 @@ fn active_query_types_on_hover() {
     let h = c.request_until("textDocument/hover", json!({"textDocument": {"uri": uri(&ctl)}, "position": pos}));
     let md = h["contents"]["value"].as_str().unwrap_or_default();
     assert!(md.contains("`\\app\\models\\Post|null`"), "{h}");
+    c.shutdown();
+}
+
+/// Line and UTF-16 column, as Zed counts them.
+fn position16(text: &str, needle: &str, extra: usize) -> Value {
+    let off = text.rfind(needle).unwrap_or_else(|| panic!("{needle} not found")) + extra;
+    let line = text[..off].matches('\n').count();
+    let start = text[..off].rfind('\n').map_or(0, |i| i + 1);
+    json!({"line": line, "character": text[start..off].encode_utf16().count()})
+}
+
+#[test]
+fn cyrillic_views_with_utf16_positions() {
+    let root = fixture("viewctx");
+    let mut c = Client::start();
+    let init = c.initialize_with(&root, json!(["utf-16"]));
+    assert_ne!(init["capabilities"]["positionEncoding"], "utf-8", "{init}");
+    let view = root.join("views/site/index.php");
+    let src = std::fs::read_to_string(&view).unwrap();
+    let text = format!(
+        "<?php /* Главная страница: «Привет» 😀 */ ?>\n{src}\n<h1>Заголовок</h1>\n\
+         <?php $t = 'ўзбек'; /* а) б->в */ echo $this->title, $this->context->menu; ?>\n"
+    );
+    c.open_text(&view, &text);
+    let complete = |c: &mut Client, needle: &str, extra: usize| {
+        let pos = position16(&text, needle, extra);
+        labels(
+            &c.request_until("textDocument/completion", json!({"textDocument": {"uri": uri(&view)}, "position": pos})),
+        )
+    };
+    let l = complete(&mut c, "$this->context->menu", "$this->context->".len());
+    assert!(l.contains(&"menu".to_string()), "{l:?}");
+    let l = complete(&mut c, "$this->title, ", "$this->".len());
+    assert!(!l.is_empty(), "nothing after $this->");
+    // Right after a Cyrillic letter, where the server used to crash.
+    let pos = position16(&text, "а) б", "а".len());
+    let r = c.request_raw("textDocument/completion", json!({"textDocument": {"uri": uri(&view)}, "position": pos}));
+    assert!(r.get("error").is_none(), "{r}");
+    let pos = position16(&text, "$this->title, ", "$this->t".len());
+    let r = c.request("textDocument/hover", json!({"textDocument": {"uri": uri(&view)}, "position": pos}));
+    let range = &r["range"];
+    assert_eq!(range["start"], position16(&text, "$this->title, ", "$this->".len()), "{r}");
+    assert_eq!(range["end"], position16(&text, "$this->title, ", "$this->title".len()), "{r}");
+
+    // A request the server can't read gets an error, and the server goes on.
+    let r = c.request_raw("textDocument/completion", json!({"textDocument": 42}));
+    assert!(r.get("error").is_some(), "{r}");
+    let l = complete(&mut c, "$this->context->menu", "$this->context->".len());
+    assert!(l.contains(&"menu".to_string()), "{l:?}");
     c.shutdown();
 }

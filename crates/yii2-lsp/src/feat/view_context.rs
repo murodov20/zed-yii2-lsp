@@ -1055,7 +1055,7 @@ fn member_at<'t>(ctx: &Ctx<'t>, offset: usize, full_word: bool) -> Option<(Node<
             end += 1;
         }
     }
-    if start < 3 || &ctx.src[start - 2..start] != "->" {
+    if start < 3 || &b[start - 2..start] != b"->" {
         return None;
     }
     let arrow = start - 2;
