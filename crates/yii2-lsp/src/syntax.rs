@@ -356,7 +356,9 @@ pub fn is_component_receiver(node: Node, src: &str, scope: &NameScope, id: &str)
     }
     if node.kind() == "member_call_expression" {
         if let (Some(obj), Some(name)) = (node.child_by_field_name("object"), node.child_by_field_name("name")) {
-            let getter = format!("get{}{}", id[..1].to_ascii_uppercase(), &id[1..]);
+            let mut chars = id.chars();
+            let first = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+            let getter = format!("get{first}{}", chars.as_str());
             return is_yii_app(obj, src, scope) && php::text(name, src).eq_ignore_ascii_case(&getter);
         }
     }

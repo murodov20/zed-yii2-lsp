@@ -35,6 +35,20 @@ pub fn log(level: u8, msg: impl AsRef<str>) {
     }
 }
 
+/// Runs `f` and turns a panic into an error message, so that a bug hit by
+/// one request or file doesn't stop the whole server.
+fn guard<R>(what: &str, f: impl FnOnce() -> R) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
+        let msg = e
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into());
+        log(0, format!("{what} failed: {msg}"));
+        msg
+    })
+}
+
 fn set_log_level(s: Option<&str>) {
     let lvl = match s.map(|s| s.to_ascii_lowercase()) {
         Some(ref s) if s == "error" => 0,
@@ -64,8 +78,8 @@ struct State {
     published: HashSet<String>,
     building: bool,
     rebuild_queued: bool,
-    model_tx: Sender<Arc<Workspace>>,
-    model_rx: Receiver<Arc<Workspace>>,
+    model_tx: Sender<Option<Arc<Workspace>>>,
+    model_rx: Receiver<Option<Arc<Workspace>>>,
     next_request: i32,
 }
 
@@ -319,15 +333,47 @@ impl State {
                                 self.wait_for_exit();
                                 return Ok(());
                             }
-                            self.on_request(req)?;
+                            let (id, method) = (req.id.clone(), req.method.clone());
+                            match guard(&method, || self.on_request(req)) {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    log(0, format!("{method}: {e}"));
+                                    self.send(Message::Response(Response::new_err(
+                                        id,
+                                        ErrorCode::InvalidParams as i32,
+                                        e.to_string(),
+                                    )));
+                                }
+                                Err(panic) => self.send(Message::Response(Response::new_err(
+                                    id,
+                                    ErrorCode::InternalError as i32,
+                                    format!("yii2-lsp internal error: {panic}"),
+                                ))),
+                            }
                         }
-                        Message::Notification(n) => self.on_notification(n)?,
+                        Message::Notification(n) => {
+                            let method = n.method.clone();
+                            if let Ok(Err(e)) = guard(&method, || self.on_notification(n)) {
+                                log(0, format!("{method}: {e}"));
+                            }
+                        }
                         Message::Response(_) => {}
                     }
                 }
                 recv(model_rx) -> ws => {
-                    if let Ok(ws) = ws {
-                        self.on_model(ws);
+                    match ws {
+                        Ok(Some(ws)) => {
+                            let _ = guard("project model update", || self.on_model(ws));
+                        }
+                        // The build failed: keep the previous model.
+                        Ok(None) => {
+                            self.building = false;
+                            if self.rebuild_queued {
+                                self.rebuild_queued = false;
+                                self.start_build();
+                            }
+                        }
+                        Err(_) => {}
                     }
                 }
             }
@@ -392,7 +438,10 @@ impl State {
         let tx = self.model_tx.clone();
         std::thread::spawn(move || {
             let started = std::time::Instant::now();
-            let ws = Workspace::build(&folders, &settings);
+            let Ok(ws) = guard("project model build", || Workspace::build(&folders, &settings)) else {
+                let _ = tx.send(None);
+                return;
+            };
             log(
                 2,
                 format!(
@@ -421,7 +470,7 @@ impl State {
             for e in &ws.errors {
                 log(1, e);
             }
-            let _ = tx.send(Arc::new(ws));
+            let _ = tx.send(Some(Arc::new(ws)));
         });
     }
 

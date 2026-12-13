@@ -10,7 +10,7 @@ use crate::text::{span_at, Span};
 use crate::version;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use tree_sitter::Node;
 
 const MAX_SCAN_FILES: usize = 30_000;
@@ -355,8 +355,13 @@ impl ClassIndex {
 
     /// Facts of every project file.
     pub fn facts(&self) -> Vec<(PathBuf, FileFacts)> {
-        let mut v: Vec<(PathBuf, FileFacts)> =
-            self.facts.read().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut v: Vec<(PathBuf, FileFacts)> = self
+            .facts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
@@ -366,7 +371,7 @@ impl ClassIndex {
         self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let facts = file_facts(path, src);
         {
-            let mut f = self.facts.write().unwrap();
+            let mut f = self.facts.write().unwrap_or_else(PoisonError::into_inner);
             if facts.is_empty() {
                 f.remove(path);
             } else {
@@ -374,8 +379,8 @@ impl ClassIndex {
             }
         }
         let classes = parse_classes(path, src, &self.root, false);
-        let mut user = self.user.write().unwrap();
-        let mut by_file = self.by_file.write().unwrap();
+        let mut user = self.user.write().unwrap_or_else(PoisonError::into_inner);
+        let mut by_file = self.by_file.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(old) = by_file.remove(path) {
             for k in old {
                 user.remove(&k);
@@ -395,7 +400,7 @@ impl ClassIndex {
         let mut v: Vec<PathBuf> = self
             .facts
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, f)| f.renders.dynamic || f.renders.stems.iter().any(|s| s == stem))
             .map(|(p, _)| p.clone())
@@ -405,14 +410,15 @@ impl ClassIndex {
     }
 
     pub fn user_classes(&self) -> Vec<Arc<ClassInfo>> {
-        let mut v: Vec<Arc<ClassInfo>> = self.user.read().unwrap().values().cloned().collect();
+        let mut v: Vec<Arc<ClassInfo>> =
+            self.user.read().unwrap_or_else(PoisonError::into_inner).values().cloned().collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
 
     pub fn classes_in_file(&self, path: &Path) -> Vec<Arc<ClassInfo>> {
-        let keys = self.by_file.read().unwrap().get(path).cloned().unwrap_or_default();
-        let user = self.user.read().unwrap();
+        let keys = self.by_file.read().unwrap_or_else(PoisonError::into_inner).get(path).cloned().unwrap_or_default();
+        let user = self.user.read().unwrap_or_else(PoisonError::into_inner);
         keys.iter().filter_map(|k| user.get(k).cloned()).collect()
     }
 
@@ -422,10 +428,10 @@ impl ClassIndex {
         if key.is_empty() {
             return None;
         }
-        if let Some(c) = self.user.read().unwrap().get(&key) {
+        if let Some(c) = self.user.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return Some(c.clone());
         }
-        if let Some(c) = self.vendor.lock().unwrap().get(&key) {
+        if let Some(c) = self.vendor.lock().unwrap_or_else(PoisonError::into_inner).get(&key) {
             return c.clone();
         }
         let mut found = None;
@@ -436,7 +442,7 @@ impl ClassIndex {
             let Ok(src) = std::fs::read_to_string(&file) else { continue };
             let vendor = crate::eval::is_vendor_path(file.strip_prefix(&self.root).unwrap_or(&file));
             let classes = parse_classes(&file, &src, &self.root, vendor);
-            let mut cache = self.vendor.lock().unwrap();
+            let mut cache = self.vendor.lock().unwrap_or_else(PoisonError::into_inner);
             for c in classes {
                 let k = c.name.to_ascii_lowercase();
                 let c = Arc::new(c);
@@ -450,7 +456,7 @@ impl ClassIndex {
             }
         }
         if found.is_none() {
-            self.vendor.lock().unwrap().insert(key, None);
+            self.vendor.lock().unwrap_or_else(PoisonError::into_inner).insert(key, None);
         }
         found
     }
